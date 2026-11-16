@@ -1,12 +1,12 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  */
-#include "L1PrefetchPSFacts.h"
-#include "L1PrefetchPSAddress.h"
+#include "L1PrefetchFacts.h"
+#include "L1PrefetchAddress.h"
 #include "bishengir/Dialect/Analysis/VFFusion/CostModelInfo/CostModelInfo.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

@@ -14,8 +14,8 @@ def run(source, *passes, ok=True):
         assert "program_split.transformed" not in result.stdout
     return result.stdout
 
-for path in ("role-derivation.mlir", "l1-prefetch-ps-nested.mlir",
-             "l1-prefetch-ps-jagged.mlir", "l1-prefetch-ps-flat.mlir",
+for path in ("role-derivation.mlir", "l1-prefetch-nested.mlir",
+             "l1-prefetch-offset-bounded.mlir", "l1-prefetch-flat.mlir",
              "program-tiles.mlir"):
     source = (root / path).read_text().split("// -----")[0]
     accepted = run(source, "--l1-prefetch-analyze")

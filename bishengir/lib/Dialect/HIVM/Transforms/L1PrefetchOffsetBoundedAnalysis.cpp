@@ -1,9 +1,9 @@
-//===- L1PrefetchPSJaggedAnalysis.cpp - Jagged copy proof ----------------===//
+//===- L1PrefetchOffsetBoundedAnalysis.cpp - Jagged copy proof ----------------===//
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-#include "L1PrefetchPSFacts.h"
+#include "L1PrefetchFacts.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

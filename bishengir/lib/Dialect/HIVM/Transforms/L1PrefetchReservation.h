@@ -1,9 +1,9 @@
 // Physical reservation shared by retry feasibility and L1 materialization.
-#ifndef BISHENGIR_L1PREFETCHPS_RESERVATION_H
-#define BISHENGIR_L1PREFETCHPS_RESERVATION_H
+#ifndef BISHENGIR_L1PREFETCH_RESERVATION_H
+#define BISHENGIR_L1PREFETCH_RESERVATION_H
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include <limits>
 

@@ -1,5 +1,5 @@
 // RUN: bishengir-opt %s --l1-prefetch-analyze --l1-prefetch-normalize | FileCheck %s
-// RUN: python3 %S/Inputs/check_address_equivalence.py bishengir-opt bishengir-compile %s %S/l1-prefetch-ps-flat.mlir
+// RUN: python3 %S/Inputs/check_address_equivalence.py bishengir-opt bishengir-compile %s %S/l1-prefetch-flat.mlir
 // CHECK: persistent_runtime = 1 : i32
 // CHECK-NOT: l1_prefetch_ps.facts
 // Arithmetic is equal at the original i32/index widths. The duplicated div/rem

@@ -6,9 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "L1PrefetchPSCommon.h"
-#include "L1PrefetchPSDependencies.h"
-#include "L1PrefetchPSReservation.h"
+#include "L1PrefetchAnalysisUtils.h"
+#include "L1PrefetchDependencies.h"
+#include "L1PrefetchReservation.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"

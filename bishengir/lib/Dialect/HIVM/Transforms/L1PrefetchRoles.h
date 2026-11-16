@@ -1,8 +1,8 @@
 // Access-derived roles shared by analysis, transformation and contract writing.
-#ifndef BISHENGIR_L1PREFETCHPS_ROLES_H
-#define BISHENGIR_L1PREFETCHPS_ROLES_H
+#ifndef BISHENGIR_L1PREFETCH_ROLES_H
+#define BISHENGIR_L1PREFETCH_ROLES_H
 
-#include "L1PrefetchPSCommon.h"
+#include "L1PrefetchAnalysisUtils.h"
 
 namespace mlir::hivm::l1prefetch {
 

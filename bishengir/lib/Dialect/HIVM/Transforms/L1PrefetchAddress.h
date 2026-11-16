@@ -1,8 +1,8 @@
 // Exact, read-only equality of integer address expressions. No range inference.
-#ifndef BISHENGIR_L1PREFETCHPS_ADDRESS_H
-#define BISHENGIR_L1PREFETCHPS_ADDRESS_H
+#ifndef BISHENGIR_L1PREFETCH_ADDRESS_H
+#define BISHENGIR_L1PREFETCH_ADDRESS_H
 
-#include "L1PrefetchPSCommon.h"
+#include "L1PrefetchAnalysisUtils.h"
 #include "llvm/ADT/APInt.h"
 
 namespace mlir::hivm::l1prefetch {

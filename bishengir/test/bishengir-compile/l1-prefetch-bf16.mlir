@@ -1,6 +1,6 @@
 // Dtype-only variant of the real original-GELU TTAdapter input. Keep its FP32
 // arithmetic, bounds and 128-KiB allocation; only storage changes to BF16.
-// RUN: sed 's/f16/bf16/g' %S/l1-prefetch-ps-nested.mlir > %t.input.mlir
+// RUN: sed 's/f16/bf16/g' %S/l1-prefetch-nested.mlir > %t.input.mlir
 // RUN: mkdir -p %t.ir
 // RUN: bishengir-compile %t.input.mlir --target=Ascend950PR_9589 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true --save-temps=%t.ir -o %t.o
 // RUN: python3 %S/Inputs/l1-contract/check.py %S/Inputs/l1-contract/bf16.json %t.o.program_split.json

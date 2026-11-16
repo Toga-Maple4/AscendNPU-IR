@@ -1,6 +1,6 @@
 // Shared dependency reproduction and execution-domain checks for New-L1.
-#ifndef BISHENGIR_L1PREFETCHPS_DEPENDENCIES_H
-#define BISHENGIR_L1PREFETCHPS_DEPENDENCIES_H
+#ifndef BISHENGIR_L1PREFETCH_DEPENDENCIES_H
+#define BISHENGIR_L1PREFETCH_DEPENDENCIES_H
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

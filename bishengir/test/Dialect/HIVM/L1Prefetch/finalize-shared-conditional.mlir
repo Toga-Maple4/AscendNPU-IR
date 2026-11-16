@@ -1,5 +1,5 @@
 // RUN: bishengir-opt %s -l1-prefetch-balance-sync | FileCheck %s
-// Captured from l1-prefetch-ps-retry.mlir with shared UB conditional intact.
+// Captured from l1-prefetch-retry.mlir with shared UB conditional intact.
 // Both cores must participate in the existing handshake on inactive work.
 // CHECK-LABEL: func.func @_gelu_direct_56aiv_mix_aic(
 // CHECK: scf.for

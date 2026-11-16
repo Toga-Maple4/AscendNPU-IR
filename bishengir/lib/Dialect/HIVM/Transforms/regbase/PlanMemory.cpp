@@ -37,7 +37,7 @@
 #include "llvm/Support/WithColor.h"
 #include <algorithm>
 #include <limits>
-#include "../L1PrefetchPSCapacity.h"
+#include "../L1PrefetchCapacity.h"
 #include "bishengir/Dialect/HIVM/Utils/UBPlanReleaseUtils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 

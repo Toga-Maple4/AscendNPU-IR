@@ -5,11 +5,11 @@
  * This pass only annotates. The accepted retry normalizes the proved loops;
  * the launcher enforces the runtime premises derived from the accepted IR.
  */
-#include "L1PrefetchPSAddress.h"
-#include "L1PrefetchPSFacts.h"
-#include "L1PrefetchPSProgram.h"
+#include "L1PrefetchAddress.h"
+#include "L1PrefetchFacts.h"
+#include "L1PrefetchProgram.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

@@ -1,7 +1,7 @@
 // Direct tests of the private handoff, independent of the digest checkpoint.
-#include "L1PrefetchPSAddress.h"
-#include "L1PrefetchPSFacts.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "L1PrefetchAddress.h"
+#include "L1PrefetchFacts.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"

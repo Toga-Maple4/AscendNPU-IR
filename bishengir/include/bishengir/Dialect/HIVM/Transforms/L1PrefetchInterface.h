@@ -1,6 +1,6 @@
-//===- L1PrefetchPS.h - Program-split boundary ---*- C++ -*-===//
-#ifndef BISHENGIR_HIVM_L1PREFETCHPS_H
-#define BISHENGIR_HIVM_L1PREFETCHPS_H
+//===- L1PrefetchInterface.h - Program-split boundary ---*- C++ -*-===//
+#ifndef BISHENGIR_HIVM_L1PREFETCHINTERFACE_H
+#define BISHENGIR_HIVM_L1PREFETCHINTERFACE_H
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"

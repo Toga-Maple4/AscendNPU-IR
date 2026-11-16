@@ -1,8 +1,8 @@
 // Shared ABI, operation inventory and proofs for program-split candidates.
-#ifndef BISHENGIR_L1PREFETCHPS_COMMON_H
-#define BISHENGIR_L1PREFETCHPS_COMMON_H
+#ifndef BISHENGIR_L1PREFETCH_ANALYSIS_UTILS_H
+#define BISHENGIR_L1PREFETCH_ANALYSIS_UTILS_H
 
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchPS.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"

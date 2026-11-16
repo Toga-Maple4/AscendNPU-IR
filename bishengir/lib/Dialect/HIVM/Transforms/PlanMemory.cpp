@@ -16,7 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bishengir/Dialect/HIVM/Transforms/PlanMemory.h"
-#include "L1PrefetchPSCapacity.h"
+#include "L1PrefetchCapacity.h"
 #include "bishengir/Dialect/HIVM/Utils/UBPlanReleaseUtils.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"

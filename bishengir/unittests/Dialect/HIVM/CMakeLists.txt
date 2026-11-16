@@ -1,5 +1,5 @@
 add_bishengir_unittest(BiShengIRL1ProofTests
-  L1ProofTest.cpp
+  L1PrefetchProofTest.cpp
 )
 
 target_include_directories(BiShengIRL1ProofTests PRIVATE

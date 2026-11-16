@@ -1,9 +1,9 @@
 // Whole-program staging proofs. Computation and output addressing stay intact.
-#ifndef BISHENGIR_L1PREFETCHPS_PROGRAM_H
-#define BISHENGIR_L1PREFETCHPS_PROGRAM_H
+#ifndef BISHENGIR_L1PREFETCH_PROGRAM_H
+#define BISHENGIR_L1PREFETCH_PROGRAM_H
 
-#include "L1PrefetchPSFacts.h"
-#include "L1PrefetchPSDependencies.h"
+#include "L1PrefetchFacts.h"
+#include "L1PrefetchDependencies.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 

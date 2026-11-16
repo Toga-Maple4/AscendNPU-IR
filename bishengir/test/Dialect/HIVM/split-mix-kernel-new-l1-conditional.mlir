@@ -1,5 +1,5 @@
 // RUN: bishengir-opt %s -hivm-split-mixed-if-conditionals -hivm-split-mix-kernel | FileCheck %s
-// Captured from the unchanged l1-prefetch-ps-retry.mlir New-L1 attempt.
+// Captured from the unchanged l1-prefetch-retry.mlir New-L1 attempt.
 // The core-partitioned conditional yields shared UB storage to vector work.
 // It must retain the allocation scope and not substitute a tensor.empty.
 // CHECK-LABEL: func.func @_gelu_direct_56aiv_mix_aic(

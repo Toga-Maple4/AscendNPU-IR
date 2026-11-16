@@ -126,8 +126,8 @@ add_bishengir_dialect_library(BiShengIRHIVMTransforms
   OutlineAllocInVF.cpp
   OutlineCopyInVF.cpp
   L1PrefetchAnalyze.cpp
-  L1PrefetchPSNestedAnalysis.cpp
-  L1PrefetchPSJaggedAnalysis.cpp
+  L1PrefetchNestedAnalysis.cpp
+  L1PrefetchOffsetBoundedAnalysis.cpp
   L1PrefetchNormalize.cpp
   L1PrefetchMapPrograms.cpp
   L1PrefetchMaterialize.cpp

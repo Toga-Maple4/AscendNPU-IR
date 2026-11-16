@@ -1,8 +1,8 @@
 // Compact proof results on the accepted, digest-verified pristine function.
-#ifndef BISHENGIR_L1PREFETCHPS_FACTS_H
-#define BISHENGIR_L1PREFETCHPS_FACTS_H
+#ifndef BISHENGIR_L1PREFETCH_FACTS_H
+#define BISHENGIR_L1PREFETCH_FACTS_H
 
-#include "L1PrefetchPSRoles.h"
+#include "L1PrefetchRoles.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 #include <limits>

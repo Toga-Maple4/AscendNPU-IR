@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 opt, directory = sys.argv[1], Path(sys.argv[2])
-flat = (directory / 'l1-prefetch-ps-flat.mlir').read_text()
+flat = (directory / 'l1-prefetch-flat.mlir').read_text()
 nested = (directory / 'Inputs/recovered_silu.mlir').read_text()
 prefix = '[program-split-profitability] '
 
@@ -76,7 +76,7 @@ rowwise = nested.replace('arith.index_cast %arg4 : i32 to index',
 assert analyze(rowwise, 'passed')['compute_score'] == n['compute_score']
 # Metadata-dependent trip counts do not hide a proved zero-arithmetic payload.
 # The same rule must recognize an ordinary flat copy, not a jagged family tag.
-jagged = (directory / 'l1-prefetch-ps-jagged.mlir').read_text()
+jagged = (directory / 'l1-prefetch-offset-bounded.mlir').read_text()
 for source in (jagged, jagged.replace('@triton_jagged_to_dense', '@unrelated_copy'),
                jagged.replace('bf16', 'f32')):
     result = analyze(source, 'filtered',

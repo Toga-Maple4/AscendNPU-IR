@@ -1,6 +1,6 @@
 // Program-split capacity reporting adapter; MemPlan owns all physical facts.
-#ifndef BISHENGIR_L1PREFETCHPS_CAPACITY_H
-#define BISHENGIR_L1PREFETCHPS_CAPACITY_H
+#ifndef BISHENGIR_L1PREFETCH_CAPACITY_H
+#define BISHENGIR_L1PREFETCH_CAPACITY_H
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/Transforms/SelectedCapacity.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
