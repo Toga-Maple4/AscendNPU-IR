@@ -3,6 +3,7 @@
 #define BISHENGIR_L1PREFETCH_PROGRAM_H
 
 #include "L1PrefetchFacts.h"
+#include "L1PrefetchAddress.h"
 #include "L1PrefetchDependencies.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -126,7 +127,8 @@ inline bool boundedProgramExtent(OpFoldResult extent, int64_t limit) {
 
 inline bool initializesPartialRectangle(Value condition,
                                         ArrayRef<OpFoldResult> sizes,
-                                        MemRefType tile) {
+                                        MemRefType tile,
+                                        AddressEquivalence &equivalence) {
   SmallVector<Value> predicates{condition};
   for (unsigned i = 0; i < predicates.size(); ++i)
     if (auto either = predicates[i].getDefiningOp<arith::OrIOp>()) {
@@ -139,7 +141,10 @@ inline bool initializesPartialRectangle(Value condition,
     if (!llvm::any_of(predicates, [&](Value value) {
           auto cmp = value.getDefiningOp<arith::CmpIOp>();
           return cmp && cmp.getPredicate() == arith::CmpIPredicate::slt &&
-                 OpFoldResult(cmp.getLhs()) == sizes[dim] &&
+                 (isa<Value>(sizes[dim])
+                      ? equivalence.equal(cmp.getLhs(), cast<Value>(sizes[dim]))
+                      : getConstantIntValue(cmp.getLhs()) ==
+                            getConstantIntValue(sizes[dim])) &&
                  isInt(cmp.getRhs(), tile.getDimSize(dim));
         }))
       return false;
@@ -180,6 +185,8 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   if (!validTile(tile, selected.size()))
     return "program_unsupported_selected_tile";
   AccessRoles roles;
+  // The singular contract output is representative: collectSelection also
+  // chooses the last store. Aliasing and completion account for ALL stores.
   auto reason =
       deriveAccessRoles(func, layout, AccessSchedule::Program, selected,
                         inventory.stores.back(), {}, {}, {}, tile, roles);
@@ -188,6 +195,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   llvm::SmallPtrSet<Operation *, 16> accounted;
   SmallVector<scf::IfOp> padding;
   SmallVector<memref::CopyOp> preservePadding;
+  AddressEquivalence equivalence;
   for (auto copy : selected) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
@@ -253,7 +261,8 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     // divisibility premise or an unproved zero-padding assumption.
     if (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
         !hasUnobservableRowPadding(tensor, live, func)) {
-      if (!initializesPartialRectangle(fillGuard.getCondition(), sizes, tile))
+      if (!initializesPartialRectangle(fillGuard.getCondition(), sizes, tile,
+                                       equivalence))
         return "program_unproved_padding";
       preservePadding.push_back(copy);
     }

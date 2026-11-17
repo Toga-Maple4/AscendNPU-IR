@@ -71,6 +71,12 @@ constexpr StringLiteral kProof = "l1_prefetch_ps.proof";
 // These objects only view the current accepted IR. They are never retained
 // across passes or clones and perform no semantic eligibility analysis.
 using hivm::l1prefetch::AccessSchedule;
+struct PaddingReconstruction {
+  memref::CopyOp copy;
+  bufferization::ToTensorOp tensor;
+  linalg::FillOp fill;
+  scf::IfOp guard;
+};
 struct Selection {
   scf::ForOp outer, inner;
   SmallVector<memref::CopyOp, 2> loads;
@@ -84,6 +90,7 @@ struct Selection {
   hivm::l1prefetch::AccessRoles roles;
   Value logicalPrograms, persistentSteps, rowTasks;
   bool runtimePersistent = false;
+  SmallVector<PaddingReconstruction> preservedPadding;
 };
 
 LogicalResult handoffFailure(std::string &reason, const Twine &message) {
@@ -140,6 +147,7 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     }
     if (auto store = dyn_cast<bufferization::MaterializeInDestinationOp>(op)) {
       ++stores;
+      // Representative output role only; every Program store is retained.
       selection.store = store;
     }
     if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -288,6 +296,77 @@ LogicalResult checkPayload(func::FuncOp func, Selection &selection,
   return success();
 }
 
+// normalizeFlat retains constants/allocations/marks in the entry block and
+// clones the other entry operations, except selected views and padding guards.
+// Check reconstructed operands against that exact boundary BEFORE any rewrite.
+// An absent IRMapping entry is legitimate only for a retained definition/root.
+bool retainsLooplessOperation(Operation *op) {
+  return isa<arith::ConstantOp, memref::AllocOp, annotation::MarkOp>(op);
+}
+
+LogicalResult checkPaddingReconstruction(func::FuncOp func,
+                                         Selection &selection,
+                                         std::string &reason) {
+  for (auto copy : selection.loads) {
+    if (!copy->hasAttr("l1_prefetch_ps.preserve_padding"))
+      continue;
+    if (selection.schedule != AccessSchedule::Program &&
+        selection.schedule != AccessSchedule::Flat)
+      return handoffFailure(reason, "program_padding_unsupported_schedule");
+    auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+    if (!dst)
+      return handoffFailure(reason, "program_padding_missing_live_rectangle");
+    PaddingReconstruction padding{copy, {}, {}, {}};
+    for (Operation *user : dst.getSource().getUsers()) {
+      if (auto fill = dyn_cast<linalg::FillOp>(user)) {
+        if (padding.fill)
+          return handoffFailure(reason, "program_padding_ambiguous_fill");
+        padding.fill = fill;
+      } else if (auto tensor = dyn_cast<bufferization::ToTensorOp>(user)) {
+        if (padding.tensor)
+          return handoffFailure(reason, "program_padding_ambiguous_tensor");
+        padding.tensor = tensor;
+      }
+    }
+    if (!padding.fill || !padding.tensor)
+      return handoffFailure(reason, "program_padding_missing_fill_or_tensor");
+    padding.guard = dyn_cast<scf::IfOp>(padding.fill->getParentOp());
+    if (!padding.guard || !padding.guard->hasAttr("l1_prefetch_ps.padding") ||
+        !isFillOnlyPaddingGuard(padding.guard, func) ||
+        padding.fill.getInputs().size() != 1 ||
+        padding.fill.getOutputs().size() != 1 ||
+        padding.fill.getOutputs().front() != dst.getSource() ||
+        !hivm::l1prefetch::initializationPrecedesRead(padding.guard, copy,
+                                                      padding.tensor))
+      return handoffFailure(reason, "program_padding_invalid_initialization");
+    auto available = [&](Value value) {
+      if (!value)
+        return false;
+      if (auto arg = dyn_cast<BlockArgument>(value))
+        return arg.getOwner() == &func.front();
+      Operation *def = value.getDefiningOp();
+      if (def->getParentOp() != func || !def->isBeforeInBlock(padding.tensor))
+        return false;
+      if (retainsLooplessOperation(def))
+        return true;
+      if (def->hasAttr("l1_prefetch_ps.padding") ||
+          def->hasAttr("l1_prefetch_ps.load"))
+        return false;
+      return !llvm::any_of(selection.loads, [&](memref::CopyOp selected) {
+        return selected.getTarget().getDefiningOp() == def;
+      });
+    };
+    if (!available(padding.fill.getInputs().front()) ||
+        !available(padding.guard.getCondition()))
+      return handoffFailure(reason, "program_padding_unavailable_dependency");
+    for (OpFoldResult size : dst.getMixedSizes())
+      if (auto value = dyn_cast<Value>(size); value && !available(value))
+        return handoffFailure(reason, "program_padding_unavailable_dependency");
+    selection.preservedPadding.push_back(padding);
+  }
+  return success();
+}
+
 FailureOr<Selection> readSelection(func::FuncOp func,
                                    hivm::l1prefetch::KernelLayout &layout,
                                    std::string &reason) {
@@ -303,7 +382,8 @@ FailureOr<Selection> readSelection(func::FuncOp func,
   selection.roles = facts->roles;
   // Physical handoff checks consume the proof; they do not recognize eligibility.
   if (failed(checkLoopNesting(func, selection, reason)) ||
-      failed(checkPayload(func, selection, *facts, reason)))
+      failed(checkPayload(func, selection, *facts, reason)) ||
+      failed(checkPaddingReconstruction(func, selection, reason)))
     return failure();
   if (selection.schedule == AccessSchedule::Flat) {
     selection.flatBound = dyn_cast<BlockArgument>(selection.roles.size);
@@ -698,7 +778,7 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
   Location loc = func.getLoc();
   SmallVector<Operation *> original;
   for (Operation &op : func.getBody().front().without_terminator())
-    if (!isa<arith::ConstantOp, memref::AllocOp, annotation::MarkOp>(op))
+    if (!retainsLooplessOperation(&op))
       original.push_back(&op);
   b.setInsertionPoint(func.getBody().front().getTerminator());
   Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
@@ -739,18 +819,17 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
           Value{});
     } else if (auto tensor = dyn_cast<bufferization::ToTensorOp>(op)) {
       auto cloned = cast<bufferization::ToTensorOp>(b.clone(*op, mapping));
-      for (auto copy : selection.loads) {
-        auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-        if (!copy->hasAttr("l1_prefetch_ps.preserve_padding") ||
-            dst.getSource() != tensor.getMemref())
+      for (auto paddingPlan : selection.preservedPadding) {
+        if (paddingPlan.tensor != tensor)
           continue;
-        Value pad, condition;
-        for (Operation *user : dst.getSource().getUsers())
-          if (auto fill = dyn_cast<linalg::FillOp>(user)) {
-            pad = mapping.lookupOrDefault(fill.getInputs().front());
-            condition = mapping.lookupOrDefault(
-                cast<scf::IfOp>(fill->getParentOp()).getCondition());
-          }
+        auto dst =
+            paddingPlan.copy.getTarget().getDefiningOp<memref::SubViewOp>();
+        // The read-only handoff check proved that each missing mapping entry
+        // names a retained entry definition or function argument.
+        Value pad =
+            mapping.lookupOrDefault(paddingPlan.fill.getInputs().front());
+        Value condition =
+            mapping.lookupOrDefault(paddingPlan.guard.getCondition());
         auto type = cast<RankedTensorType>(cloned.getType());
         auto padding =
             b.create<scf::IfOp>(loc, TypeRange{type}, condition, true);

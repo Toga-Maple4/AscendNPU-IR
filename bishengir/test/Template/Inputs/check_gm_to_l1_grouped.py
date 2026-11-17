@@ -72,8 +72,8 @@ HARNESS = r'''
 #include "template.cpp"
 template<class T> void check(int64_t rows, int64_t cols, int64_t src_stride,
     int64_t dst_stride, int offset, std::vector<int> counts, pad_t pad = pad_t::PAD_NONE) {
-  const size_t src_n = offset + rows*src_stride + 32;
-  const size_t dst_n = offset + rows*dst_stride + 32;
+  const size_t src_n = offset + (rows ? (rows-1)*src_stride + cols : 0) + 32;
+  const size_t dst_n = offset + (rows ? (rows-1)*dst_stride + std::max(cols, dst_stride) : 0) + 32;
   T *src=static_cast<T*>(std::aligned_alloc(32, (src_n*sizeof(T)+31)/32*32));
   T *dst=static_cast<T*>(std::aligned_alloc(32, (dst_n*sizeof(T)+31)/32*32));
   assert(src && dst);
@@ -104,6 +104,8 @@ template<class T> void check(int64_t rows, int64_t cols, int64_t src_stride,
       assert(dst[offset+row*dst_stride+col]==static_cast<T>(-1));
   }
   for (int i=0;i<offset;++i) assert(dst[i]==static_cast<T>(-1));
+  const size_t tail = offset + (rows ? (rows-1)*dst_stride + cols : 0);
+  for (size_t i=tail;i<dst_n;++i) assert(dst[i]==static_cast<T>(-1));
   std::free(src);std::free(dst);
 }
 int main() {
@@ -111,6 +113,11 @@ int main() {
   check<uint16_t>(16,4096,16384,4096,0,{16}); // original FP16
   check<float>(3,16,48,24,8,{3}); // nonzero offset and gaps in both spaces
   check<float>(4096,8,16,8,0,{4095,1}); // burst-count chunk plus tail
+  // A positive GM pitch may be smaller than the live width. Each overlapping
+  // readonly source row must still arrive intact in its distinct L1 row.
+  check<float>(3,128,1,128,0,{1,1,1});
+  check<uint16_t>(3,128,1,144,0,{1,1,1});
+  check<float>(3,128,128,128,0,{3}); // boundary: touching rows may group
   check<float>(2,5,8,8,0,{1,1}); // unaligned row length
   check<float>(2,8,13,8,0,{2}); // GM row pitch is byte-granular
   check<float>(16,2048,8195,2048,0,{16}); // recovered partial FP32, full-width tile

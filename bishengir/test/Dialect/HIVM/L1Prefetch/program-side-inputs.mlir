@@ -3,6 +3,9 @@
 // RUN: sed 's/ascend.memory.pointer_args_noalias, //' %s | bishengir-opt --l1-prefetch-analyze | FileCheck %s --check-prefix=NOALIAS
 // RUN: sed 's/reinterpret_cast %arg4 /reinterpret_cast %arg3 /' %s | bishengir-opt --l1-prefetch-analyze | FileCheck %s --check-prefix=SIDEALIAS
 // RUN: sed 's/arith.ori %20, %21/arith.andi %20, %21/' %s | bishengir-opt --l1-prefetch-analyze | FileCheck %s --check-prefix=PADDING
+// Equivalent predicate spelling must reach normalization, not just acceptance.
+// RUN: sed 's/^    %20 = arith.cmpi slt, %17,/%equiv = arith.addi %17, %c0 : index\n    %20 = arith.cmpi slt, %equiv,/' %s | bishengir-opt --l1-prefetch-analyze --l1-prefetch-normalize | FileCheck %s
+// RUN: sed 's/^    %20 = arith.cmpi slt, %17,/%wrong = arith.addi %17, %c8 : index\n    %20 = arith.cmpi slt, %wrong,/' %s | bishengir-opt --l1-prefetch-analyze | FileCheck %s --check-prefix=PADDING
 // NOALIAS: l1_prefetch_ps.reject_reason = "missing_pointer_noalias_contract"
 // SIDEALIAS: l1_prefetch_ps.reject_reason = "program_unmodelled_side_input"
 // PADDING: l1_prefetch_ps.reject_reason = "program_unproved_padding"

@@ -1,6 +1,7 @@
 // Direct tests of the private handoff, independent of the digest checkpoint.
 #include "L1PrefetchAddress.h"
 #include "L1PrefetchFacts.h"
+#include "L1PrefetchProgram.h"
 #include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -204,6 +205,14 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
   alloc->setAttr("l1_prefetch_ps.padding", unit);
   expectFailure("padding guard must contain only a fill and yield");
   alloc->removeAttr("l1_prefetch_ps.padding");
+  // Non-Program schedules still reject multiple stores at the handoff,
+  // before the generic materializer can see them.
+  auto store =
+      *func.getOps<bufferization::MaterializeInDestinationOp>().begin();
+  OpBuilder storeBuilder(store);
+  auto duplicate = storeBuilder.clone(*store);
+  expectFailure("expected one completion store");
+  duplicate->erase();
   // Moving the tensor view under an otherwise valid guard breaks parentage.
   OpBuilder opBuilder(&context);
   opBuilder.setInsertionPoint(tensor);
@@ -215,6 +224,130 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
   guard.erase();
   bindProof();
   EXPECT_TRUE(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
+}
+
+TEST_F(L1ProofTest, PreservedPaddingPreflightChecksCloneAvailability) {
+  context.loadDialect<bufferization::BufferizationDialect, scf::SCFDialect,
+                      tensor::TensorDialect, linalg::LinalgDialect>();
+  module = parseSourceString<ModuleOp>(R"mlir(
+    module {
+      func.func @padding(%lock: memref<?xi8>, %workspace: memref<?xi8>,
+                         %input: memref<?xf32>, %output: memref<?xf32>,
+                         %rows: index, %pad: f32,
+                         %gx: i32, %gy: i32, %gz: i32,
+                         %px: i32, %py: i32, %pz: i32)
+          attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64} {
+        %two = arith.constant 2 : index
+        %zero = arith.constant 0.0 : f32
+        %padvalue = arith.addf %pad, %zero : f32
+        %partial = arith.cmpi slt, %rows, %two : index
+        %source = memref.reinterpret_cast %input to offset: [0], sizes: [2, 8], strides: [8, 1]
+          : memref<?xf32> to memref<2x8xf32>
+        %dest = memref.reinterpret_cast %output to offset: [0], sizes: [2, 8], strides: [8, 1]
+          : memref<?xf32> to memref<2x8xf32>
+        %buffer = memref.alloc() : memref<2x8xf32>
+        scf.if %partial {
+          linalg.fill ins(%padvalue : f32) outs(%buffer : memref<2x8xf32>)
+        } {l1_prefetch_ps.padding}
+        %src = memref.subview %source[0, 0] [%rows, 8] [1, 1]
+          : memref<2x8xf32> to memref<?x8xf32, strided<[8, 1]>>
+        %dst = memref.subview %buffer[0, 0] [%rows, 8] [1, 1]
+          : memref<2x8xf32> to memref<?x8xf32, strided<[8, 1]>>
+        memref.copy %src, %dst : memref<?x8xf32, strided<[8, 1]>> to memref<?x8xf32, strided<[8, 1]>>
+        %tensor = bufferization.to_tensor %buffer restrict writable : memref<2x8xf32>
+        bufferization.materialize_in_destination %tensor in writable %dest
+          : (tensor<2x8xf32>, memref<2x8xf32>) -> ()
+        return
+      }
+    })mlir",
+                                       &context);
+  ASSERT_TRUE(module);
+  func = *module->getOps<func::FuncOp>().begin();
+  Builder builder(&context);
+  auto unit = builder.getUnitAttr();
+  auto copy = *func.getOps<memref::CopyOp>().begin();
+  auto tensor = *func.getOps<bufferization::ToTensorOp>().begin();
+  auto guard = *func.getOps<scf::IfOp>().begin();
+  auto fill = cast<linalg::FillOp>(guard.thenBlock()->front());
+  auto padValue = *func.getOps<arith::AddFOp>().begin();
+  copy->setAttr("l1_prefetch_ps.load", unit);
+  copy->setAttr("l1_prefetch_ps.preserve_padding", unit);
+  func->setAttr("l1_prefetch_ps.program", unit);
+  func->setAttr("l1_prefetch_ps.accepted", unit);
+  AcceptedFacts facts{AccessSchedule::Program, {}, {}, {}, {}};
+  facts.roles.inputs.push_back(func.getArgument(2));
+  facts.roles.output = func.getArgument(3);
+  facts.roles.inputStrides.push_back(builder.getIndexAttr(8));
+  ASSERT_TRUE(succeeded(publishAcceptedFacts(func, facts)));
+  std::string diagnostic;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic &message) {
+    llvm::raw_string_ostream stream(diagnostic);
+    message.print(stream);
+    return success();
+  });
+  auto check = [&](StringRef expected = {}) {
+    func->setAttr(
+        "l1_prefetch_ps.proof",
+        builder.getStringAttr(mlir::hivm::l1PrefetchPSFingerprint(func)));
+    std::string before = mlir::hivm::l1PrefetchPSFingerprint(func);
+    diagnostic.clear();
+    EXPECT_EQ(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)),
+              expected.empty());
+    if (!expected.empty())
+      EXPECT_NE(diagnostic.find(expected.str()), std::string::npos)
+          << diagnostic;
+    EXPECT_EQ(before, mlir::hivm::l1PrefetchPSFingerprint(func));
+    EXPECT_FALSE(func->hasAttr("program_split.transformed"));
+  };
+  check(); // Cloned computed pad and condition, unchanged argument extent.
+  fill->setOperand(0, func.getArgument(5));
+  check(); // Function argument intentionally has no mapping entry.
+  fill->setOperand(0, std::next(func.front().begin())->getResult(0));
+  check(); // Retained constant intentionally has no mapping entry.
+  fill->setOperand(0, padValue.getResult());
+  guard->removeAttr("l1_prefetch_ps.padding");
+  check("program_padding_invalid_initialization");
+  guard->setAttr("l1_prefetch_ps.padding", unit);
+  padValue->moveAfter(tensor);
+  check("program_padding_unavailable_dependency");
+  padValue->moveBefore(guard);
+  check();
+  // Drop both the guard marker and fill to exercise a missing reconstruction,
+  // rather than the separate generic malformed-padding-body check.
+  guard->removeAttr("l1_prefetch_ps.padding");
+  fill.erase();
+  check("program_padding_missing_fill_or_tensor");
+}
+
+TEST_F(L1ProofTest, PaddingExtentUsesExactEquivalence) {
+  OpBuilder b(&context);
+  b.setInsertionPoint(func.front().getTerminator());
+  auto loc = func.getLoc();
+  Value rows = func.getArgument(4);
+  Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+  Value one = b.create<arith::ConstantIntOp>(loc, 1, 32);
+  Value limit = b.create<arith::ConstantIntOp>(loc, 8, 32);
+  Value equivalent = b.create<arith::AddIOp>(loc, rows, zero);
+  Value wrong = b.create<arith::AddIOp>(loc, rows, one);
+  auto tile = MemRefType::get({8, 16}, b.getF32Type());
+  SmallVector<OpFoldResult> sizes{rows, b.getIndexAttr(16)};
+  AddressEquivalence equality;
+  for (auto [extent, accepted] :
+       {std::make_pair(equivalent, true), std::make_pair(wrong, false)}) {
+    Value predicate =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, extent, limit);
+    EXPECT_EQ(initializesPartialRectangle(predicate, sizes, tile, equality),
+              accepted);
+  }
+  // Literal sizes must match too, not only dynamic SSA results.
+  sizes[0] = b.getIndexAttr(7);
+  for (int64_t value : {7, 6}) {
+    Value constant = b.create<arith::ConstantIntOp>(loc, value, 32);
+    Value predicate = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                              constant, limit);
+    EXPECT_EQ(initializesPartialRectangle(predicate, sizes, tile, equality),
+              value == 7);
+  }
 }
 
 TEST_F(L1ProofTest, SharedAddressDag) {

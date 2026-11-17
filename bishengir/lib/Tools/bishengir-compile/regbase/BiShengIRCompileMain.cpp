@@ -730,7 +730,7 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     bool probeSuccess = runHIRAttempt(*probe, config);
     if (!probeSuccess && !capacityOnlyFailure(probeStart))
       return failure();
-    bool provenMultibufferUBFailure = false;
+    bool hasUBFailureAndSelectedMultibuffering = false;
     for (auto func : probe->getOps<func::FuncOp>()) {
       auto result = func->getAttrOfType<DictionaryAttr>("program_split.memory_result");
       auto proof = func->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
@@ -745,10 +745,10 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
       if (capacity && capacity->hasMultipleSlots() && required && available &&
           available.getInt() > 0 && required.getInt() > available.getInt() &&
           uint64_t(available.getInt()) == capacity->inputs.front().capacityBits)
-        provenMultibufferUBFailure = true;
+        hasUBFailureAndSelectedMultibuffering = true;
     }
     collectedDiagnostics.resize(probeStart);
-    if (!provenMultibufferUBFailure)
+    if (!hasUBFailureAndSelectedMultibuffering)
       return false;
     if (profitability.filtered()) {
       llvm::errs() << "[program-split] filtered: compute_score_below_40\n";
@@ -756,7 +756,7 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     }
 
     llvm::errs() << "[program-split] trying New-L1 after UB failure and "
-                    "selected-multibuffer proof\n";
+                    "confirmed selected-input multibuffering\n";
     BiShengIRCompileMainConfig splitConfig = requestedConfig;
     splitConfig.setEnableProgramSplitMix(true);
     splitConfig.setEnableAutoMultiBuffer(false);

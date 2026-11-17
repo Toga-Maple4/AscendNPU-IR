@@ -29,7 +29,7 @@ assert output.exists()
 accepted = json.loads(sidecar.read_text())
 assert accepted["kind"] == "split_mix_half_grid", accepted
 first = result.stdout.index("trying ordinary MB before memory fallback")
-second = result.stdout.index("trying New-L1 after UB failure and selected-multibuffer proof")
+second = result.stdout.index("trying New-L1 after UB failure and confirmed selected-input multibuffering")
 assert first < second
 assert "set enable-auto-multi-buffer to false" not in result.stdout
 
@@ -43,7 +43,7 @@ ordinary = json.loads(sidecar.read_text())
 assert ordinary["kind"] == "ordinary", ordinary
 assert ordinary["reason"] == "missing_pointer_noalias_contract", ordinary
 assert ordinary["compile_options"]["enable_auto_multi_buffer"] is False, ordinary
-assert "trying New-L1 after UB failure and selected-multibuffer proof" not in result.stdout
+assert "trying New-L1 after UB failure and confirmed selected-input multibuffering" not in result.stdout
 assert "set enable-auto-multi-buffer to false" in result.stdout
 
 # Invalid source-supplied plan is an error, never an ordinary fallback.

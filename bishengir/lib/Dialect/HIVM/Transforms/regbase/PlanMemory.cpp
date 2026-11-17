@@ -3180,6 +3180,9 @@ PlanMemoryPass::PlanMemoryForFuncOp(
   // The compiler first gives New-L1 an opportunity before MB-off/reuse
   // fallbacks. Unmarked ordinary compilations retain upstream's retry policy.
   const bool deferFallback = moduleOp->hasAttr("hivm.defer_memory_fallback");
+  // Attempt-local diagnostics, readable by retry orchestration and failure IR
+  // dumps. Clear on re-entry; a terminal failed module may retain the record,
+  // but it never certifies semantic acceptance or a successful executable.
   funcOp->removeAttr("hivm.memory_failure");
   // An integer payload preserves the source split schedule's 20 seeded
   // attempts; a unit marker keeps the upstream initial tier of three attempts.
