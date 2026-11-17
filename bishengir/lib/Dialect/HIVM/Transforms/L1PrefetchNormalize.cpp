@@ -160,7 +160,7 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     return handoffFailure(reason, "multiple inner markers");
   if (active != ((inner || loopless) ? 0u : 1u))
     return handoffFailure(reason, "unexpected active marker count");
-  if (stores != 1)
+  if (!stores || (stores != 1 && selection.schedule != AccessSchedule::Program))
     return handoffFailure(reason, "expected one completion store");
   for (auto copy : selection.loads) {
     Value target = copy.getTarget();
@@ -737,6 +737,47 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
           dst.getSource(),
           hivm::PadModeAttr::get(func.getContext(), hivm::PadMode::PadNull),
           Value{});
+    } else if (auto tensor = dyn_cast<bufferization::ToTensorOp>(op)) {
+      auto cloned = cast<bufferization::ToTensorOp>(b.clone(*op, mapping));
+      for (auto copy : selection.loads) {
+        auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+        if (!copy->hasAttr("l1_prefetch_ps.preserve_padding") ||
+            dst.getSource() != tensor.getMemref())
+          continue;
+        Value pad, condition;
+        for (Operation *user : dst.getSource().getUsers())
+          if (auto fill = dyn_cast<linalg::FillOp>(user)) {
+            pad = mapping.lookupOrDefault(fill.getInputs().front());
+            condition = mapping.lookupOrDefault(
+                cast<scf::IfOp>(fill->getParentOp()).getCondition());
+          }
+        auto type = cast<RankedTensorType>(cloned.getType());
+        auto padding =
+            b.create<scf::IfOp>(loc, TypeRange{type}, condition, true);
+        b.setInsertionPointToStart(&padding.getThenRegion().front());
+        Value empty = b.create<tensor::EmptyOp>(loc, type.getShape(),
+                                                type.getElementType());
+        Value initialized =
+            b.create<linalg::FillOp>(loc, ValueRange{pad}, ValueRange{empty})
+                .getResult(0);
+        SmallVector<OpFoldResult> sizes;
+        for (OpFoldResult size : dst.getMixedSizes()) {
+          if (auto value = dyn_cast<Value>(size))
+            size = mapping.lookupOrDefault(value);
+          sizes.push_back(size);
+        }
+        SmallVector<OpFoldResult> offsets(type.getRank(), b.getIndexAttr(0));
+        SmallVector<OpFoldResult> strides(type.getRank(), b.getIndexAttr(1));
+        Value live = b.create<tensor::ExtractSliceOp>(loc, cloned.getResult(),
+                                                      offsets, sizes, strides);
+        Value padded = b.create<tensor::InsertSliceOp>(loc, live, initialized,
+                                                       offsets, sizes, strides);
+        b.create<scf::YieldOp>(loc, padded);
+        b.setInsertionPointToStart(&padding.getElseRegion().front());
+        b.create<scf::YieldOp>(loc, cloned.getResult());
+        b.setInsertionPointAfter(padding);
+        mapping.map(tensor.getResult(), padding.getResult(0));
+      }
     } else {
       bool selectedView = llvm::any_of(selection.loads, [&](memref::CopyOp copy) {
         return copy.getTarget().getDefiningOp() == op;

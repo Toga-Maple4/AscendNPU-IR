@@ -1521,6 +1521,16 @@ void MemPlanRegBase::EmitPlanMemoryFailureInfo() {
   }
 }
 
+std::optional<std::pair<uint64_t, uint64_t>>
+MemPlanRegBase::getUBCapacityFailure() const {
+  auto found = failApplyBufferInfo.find(AddressSpace::UB);
+  if (found == failApplyBufferInfo.end() || ubSpaceSize <= 0 ||
+      found->second <= uint64_t(ubSpaceSize) ||
+      found->second > uint64_t(INT64_MAX))
+    return std::nullopt;
+  return std::make_pair(found->second, uint64_t(ubSpaceSize));
+}
+
 std::optional<SelectedBufferCapacity>
 MemPlanRegBase::getSelectedBufferCapacity(Value selectedBuffer) const {
   auto info = bufferInfos.find(selectedBuffer);
@@ -3170,6 +3180,7 @@ PlanMemoryPass::PlanMemoryForFuncOp(
   // The compiler first gives New-L1 an opportunity before MB-off/reuse
   // fallbacks. Unmarked ordinary compilations retain upstream's retry policy.
   const bool deferFallback = moduleOp->hasAttr("hivm.defer_memory_fallback");
+  funcOp->removeAttr("hivm.memory_failure");
   // An integer payload preserves the source split schedule's 20 seeded
   // attempts; a unit marker keeps the upstream initial tier of three attempts.
   auto deferredAttempts = moduleOp->getAttrOfType<IntegerAttr>(
@@ -3245,8 +3256,22 @@ PlanMemoryPass::PlanMemoryForFuncOp(
       capacityRequest.publish(memPlan, /*succeeded=*/true);
       return make_optional(memPlan.GetBuffer2Offsets());
     }
-    if (isLastAttempt)
-      capacityRequest.publish(memPlan, /*succeeded=*/false);
+    if (isLastAttempt) {
+      capacityRequest.publish(memPlan, /*succeeded=*/false,
+                              memPlan.getUBCapacityFailure());
+      if (deferFallback)
+        if (auto failure = memPlan.getUBCapacityFailure()) {
+          Builder b(funcOp.getContext());
+          funcOp->setAttr(
+              "hivm.memory_failure",
+              b.getDictionaryAttr(
+                  {b.getNamedAttr("space", b.getStringAttr("UB")),
+                   b.getNamedAttr("required_bits",
+                                  b.getI64IntegerAttr(failure->first)),
+                   b.getNamedAttr("capacity_bits",
+                                  b.getI64IntegerAttr(failure->second))}));
+        }
+    }
   }
   return std::nullopt;
 }

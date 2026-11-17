@@ -4,7 +4,8 @@
 // RUN: FileCheck %s --check-prefix=MATERIALIZE < %t.ir
 // RUN: FileCheck %s --check-prefix=MEMORY < %t.ir
 // RUN: FileCheck %s --check-prefix=SYNC < %t.ir
-// RUN: FileCheck %s --check-prefix=GSS < %t.ir
+// RUN: FileCheck %s --check-prefix=GSS-VECTOR < %t.ir
+// RUN: FileCheck %s --check-prefix=GSS-CUBE < %t.ir
 // RUN: python3 %S/Inputs/l1-contract/check.py %S/Inputs/l1-contract/retry.json %t.split.o.program_split.json
 // RUN: bishengir-compile %s --target=Ascend950PR_9589 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.sim.o
 // RUN: python3 %S/Inputs/l1-contract/check.py %S/Inputs/l1-contract/retry-simulator.json %t.sim.o.program_split.json
@@ -97,55 +98,57 @@
 // MEMORY-DAG: %[[L1_3:.*]] = hivm.hir.pointer_cast(%c393216_i64) : memref<16x2048xf32, #hivm.address_space<cbuf>>
 // MEMORY: %[[UB_REUSED:.*]] = hivm.hir.pointer_cast(%c0_i64) : memref<16x2048xf32, #hivm.address_space<ub>>
 // GraphSyncSolver owns bank protection and keeps both final-reader edges.
-// GSS: IR Dump After GraphSyncSolver
-// GSS: func.func @_gelu_direct_56aiv_mix_aiv
-// GSS: hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_MTE1>]
-// GSS: hivm.hir.sync_block_set[<VECTOR>, <PIPE_MTE3>, <PIPE_MTE1>]
-// GSS: scf.for
-// GSS: hivm.hir.sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_V>]
-// GSS: hivm.hir.sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_MTE3>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE3>, <PIPE_V>, <EVENT_ID0>]
-// GSS: hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
-// GSS: hivm.hir.store
-// GSS: hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_MTE1>]
-// GSS: hivm.hir.sync_block_set[<VECTOR>, <PIPE_MTE3>, <PIPE_MTE1>]
-// GSS: func.func @_gelu_direct_56aiv_mix_aic
-// GSS: hivm.hir.load
-// GSS: hivm.hir.load
-// GSS: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
-// GSS: scf.for
-// GSS: hivm.hir.sync_block_wait[<CUBE>, <PIPE_V>, <PIPE_MTE1>]
-// GSS: hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>]
+// Check each core independently: function-pass print order is not a dependency.
+// GSS-VECTOR: IR Dump After GraphSyncSolver
+// GSS-VECTOR: func.func @_gelu_direct_56aiv_mix_aiv
+// GSS-VECTOR: hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_MTE1>]
+// GSS-VECTOR: hivm.hir.sync_block_set[<VECTOR>, <PIPE_MTE3>, <PIPE_MTE1>]
+// GSS-VECTOR: scf.for
+// GSS-VECTOR: hivm.hir.sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_V>]
+// GSS-VECTOR: hivm.hir.sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_MTE3>]
+// GSS-VECTOR: hivm.hir.wait_flag[<PIPE_MTE3>, <PIPE_V>, <EVENT_ID0>]
+// GSS-VECTOR: hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+// GSS-VECTOR: hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+// GSS-VECTOR: hivm.hir.store
+// GSS-VECTOR: hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_MTE1>]
+// GSS-VECTOR: hivm.hir.sync_block_set[<VECTOR>, <PIPE_MTE3>, <PIPE_MTE1>]
+// GSS-CUBE: IR Dump After GraphSyncSolver
+// GSS-CUBE: func.func @_gelu_direct_56aiv_mix_aic
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: scf.for
+// GSS-CUBE: hivm.hir.sync_block_wait[<CUBE>, <PIPE_V>, <PIPE_MTE1>]
+// GSS-CUBE: hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>]
 // The prologue above establishes first-bank readiness. Each parity branch
 // drains its next-bank writes and both current-bank readers before advancing.
-// GSS: scf.if
-// GSS: hivm.hir.load
-// GSS: hivm.hir.load
-// GSS: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: scf.if
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
 // GSS-NOT: hivm.hir.wait_flag
-// GSS: hivm.hir.l12ub
-// GSS: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
-// GSS: hivm.hir.l12ub{{.*}}sub_blockid = true
-// GSS: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
-// GSS: } else {
-// GSS: hivm.hir.load
-// GSS: hivm.hir.load
-// GSS: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.l12ub
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
+// GSS-CUBE: hivm.hir.l12ub{{.*}}sub_blockid = true
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
+// GSS-CUBE: } else {
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.load
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
 // GSS-NOT: hivm.hir.wait_flag
-// GSS: hivm.hir.l12ub
-// GSS: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
-// GSS: hivm.hir.l12ub{{.*}}sub_blockid = true
-// GSS: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
-// GSS: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
-// GSS: hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>]
-// GSS: hivm.hir.sync_block_wait[<CUBE>, <PIPE_V>, <PIPE_MTE1>]
+// GSS-CUBE: hivm.hir.l12ub
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
+// GSS-CUBE: hivm.hir.l12ub{{.*}}sub_blockid = true
+// GSS-CUBE: hivm.hir.set_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID0>]
+// GSS-CUBE: hivm.hir.wait_flag[<PIPE_MTE1>, <PIPE_MTE2>, <EVENT_ID1>]
+// GSS-CUBE: hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>]
+// GSS-CUBE: hivm.hir.sync_block_wait[<CUBE>, <PIPE_V>, <PIPE_MTE1>]
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
   func.func @_gelu_direct_56aiv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf32> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf32> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32, %arg8: i32, %arg9: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", ascend.memory.pointer_args_noalias, mix_mode = "aiv", parallel_mode = "simd"} {

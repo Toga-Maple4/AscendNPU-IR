@@ -707,7 +707,19 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     }
     if (!capacityOnlyFailure(0))
       return failure();
-    if (!candidateAccepted)
+    bool ordinaryUBFailure = false;
+    ordinary->walk([&](func::FuncOp func) {
+      auto record = func->getAttrOfType<DictionaryAttr>("hivm.memory_failure");
+      if (!record)
+        return;
+      auto space = record.getAs<StringAttr>("space");
+      auto required = record.getAs<IntegerAttr>("required_bits");
+      auto capacity = record.getAs<IntegerAttr>("capacity_bits");
+      ordinaryUBFailure |= space && space.getValue() == "UB" && required &&
+                           capacity && capacity.getInt() > 0 &&
+                           required.getInt() > capacity.getInt();
+    });
+    if (!candidateAccepted || !ordinaryUBFailure)
       return false;
 
     // Selection marks live only in a diagnostic clone: ordinary compilation
@@ -718,7 +730,7 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     bool probeSuccess = runHIRAttempt(*probe, config);
     if (!probeSuccess && !capacityOnlyFailure(probeStart))
       return failure();
-    bool provenSelectedExcess = false;
+    bool provenMultibufferUBFailure = false;
     for (auto func : probe->getOps<func::FuncOp>()) {
       auto result = func->getAttrOfType<DictionaryAttr>("program_split.memory_result");
       auto proof = func->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
@@ -728,20 +740,23 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
         return failure();
       auto inputs = candidateRuntimeContract.getAs<DenseI32ArrayAttr>("input_args");
       auto capacity = hivm::SelectedSetCapacity::decode(result, inputs.size());
-      auto kind = result.getAs<StringAttr>("kind");
-      if (kind && kind.getValue() == "proven_selected_set_capacity_excess" &&
-          capacity && capacity->hasMultipleSlots() && capacity->exceedsCapacity())
-        provenSelectedExcess = true;
+      auto required = result.getAs<IntegerAttr>("ub_required_bits");
+      auto available = result.getAs<IntegerAttr>("ub_capacity_bits");
+      if (capacity && capacity->hasMultipleSlots() && required && available &&
+          available.getInt() > 0 && required.getInt() > available.getInt() &&
+          uint64_t(available.getInt()) == capacity->inputs.front().capacityBits)
+        provenMultibufferUBFailure = true;
     }
     collectedDiagnostics.resize(probeStart);
-    if (!provenSelectedExcess)
+    if (!provenMultibufferUBFailure)
       return false;
     if (profitability.filtered()) {
       llvm::errs() << "[program-split] filtered: compute_score_below_40\n";
       return false;
     }
 
-    llvm::errs() << "[program-split] trying New-L1 after selected-capacity proof\n";
+    llvm::errs() << "[program-split] trying New-L1 after UB failure and "
+                    "selected-multibuffer proof\n";
     BiShengIRCompileMainConfig splitConfig = requestedConfig;
     splitConfig.setEnableProgramSplitMix(true);
     splitConfig.setEnableAutoMultiBuffer(false);

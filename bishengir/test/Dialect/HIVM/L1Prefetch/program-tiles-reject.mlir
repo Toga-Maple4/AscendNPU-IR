@@ -1,6 +1,7 @@
 // RUN: bishengir-opt %s --split-input-file --l1-prefetch-analyze | FileCheck %s
-// A reduction across the invalid dimension makes discarded padding observable.
-// CHECK: l1_prefetch_ps.reject_reason = "program_observable_or_unproved_padding"
+// Observable padding is retained, including reduction across the masked axis.
+// CHECK: l1_prefetch_ps.accepted
+// CHECK: l1_prefetch_ps.preserve_padding
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   func.func @_bwd_preprocess_do_o_dot(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xbf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xbf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xbf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32 {tt.divisibility = 16 : i32}, %arg9: i32 {tt.divisibility = 16 : i32}, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32, %arg14: i32, %arg15: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, ascend.memory.pointer_args_noalias, global_kernel = "local", mix_mode = "aiv", parallel_mode = "simd"} {
     %cst = arith.constant 0.000000e+00 : f32

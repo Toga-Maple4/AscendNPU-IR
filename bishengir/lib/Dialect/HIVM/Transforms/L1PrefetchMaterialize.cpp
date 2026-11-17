@@ -111,7 +111,7 @@ struct L1PrefetchMaterializePass
     SmallVector<LoadOp> selectedLoads(inputs);
     SmallVector<bufferization::ToTensorOp> selectedTensor(inputs);
     bool invalidSelection = false;
-    StoreOp vectorStore;
+    SmallVector<StoreOp> vectorStores;
     Operation *physicalIdOp = nullptr;
     Operation *logicalIdOp = nullptr;
     Value runtimeHalfGrid;
@@ -188,13 +188,13 @@ struct L1PrefetchMaterializePass
     unsigned stores = 0;
     if (condition)
       condition.walk([&](StoreOp store) {
-        vectorStore = store;
+        vectorStores.push_back(store);
         ++stores;
       });
     auto selectedType = dyn_cast<MemRefType>(selectedAlloc[0].getType());
-    if (!loop || !condition || stores != 1 || !vectorStore || !selectedType ||
-        (selectedType.getRank() != 1 && selectedType.getRank() != 2) || !selectedType.hasStaticShape() ||
-        selectedType.getMemorySpace()) {
+    if (!loop || !condition || !stores || !selectedType ||
+        (selectedType.getRank() != 1 && selectedType.getRank() != 2) ||
+        !selectedType.hasStaticShape() || selectedType.getMemorySpace()) {
       func.emitError("L1 pipeline error: requires matched static rank-1 or rank-2 selected UB tiles");
       return signalPassFailure();
     }
@@ -512,7 +512,9 @@ struct L1PrefetchMaterializePass
                                    rewriter.getI32IntegerAttr(id));
     SmallVector<int32_t> readIds;
     for (unsigned id = 0; id < inputs; ++id) readIds.push_back(id);
-    vectorStore->setAttr(kSyncMemoryReadIds, rewriter.getDenseI32ArrayAttr(readIds));
+    for (auto store : vectorStores)
+      store->setAttr(kSyncMemoryReadIds,
+                     rewriter.getDenseI32ArrayAttr(readIds));
 
     for (unsigned id = 0; id < inputs; ++id) {
       rewriter.eraseOp(selectedLoads[id]);

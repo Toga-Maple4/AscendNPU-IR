@@ -29,15 +29,24 @@ public:
     }
   }
   template <typename Planner>
-  void publish(const Planner &plan, bool succeeded) {
+  void publish(
+      const Planner &plan, bool succeeded,
+      std::optional<std::pair<uint64_t, uint64_t>> ubFailure = std::nullopt) {
     if (!requested) return;
     auto capacity = valid ? plan.getSelectedSetCapacity(inputs) : std::nullopt;
     bool excess = capacity && capacity->hasMultipleSlots() && capacity->exceedsCapacity();
     Builder b(function.getContext());
     NamedAttrList fields;
     fields.set("version", b.getI32IntegerAttr(2));
-    fields.set("kind", b.getStringAttr(succeeded ? "ordinary_plan_succeeded" :
-        excess ? "proven_selected_set_capacity_excess" : "unknown_or_other_failure"));
+    fields.set("kind",
+               b.getStringAttr(succeeded ? "ordinary_plan_succeeded"
+                               : excess  ? "proven_selected_set_capacity_excess"
+                               : ubFailure ? "proven_ub_capacity_failure"
+                                           : "unknown_or_other_failure"));
+    if (ubFailure) {
+      fields.set("ub_required_bits", b.getI64IntegerAttr(ubFailure->first));
+      fields.set("ub_capacity_bits", b.getI64IntegerAttr(ubFailure->second));
+    }
     SmallVector<int32_t> ids;
     for (unsigned i = 0; i < inputs.size(); ++i) ids.push_back(i);
     fields.set("selected_ids", b.getDenseI32ArrayAttr(ids));

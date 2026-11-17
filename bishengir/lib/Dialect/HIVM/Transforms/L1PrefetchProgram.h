@@ -105,6 +105,48 @@ inline bool hasUnobservableRowPadding(bufferization::ToTensorOp input,
   return reachesStore;
 }
 
+// Transfers retain the original rectangle. Only its descriptor bounds need
+// proving; the original scalar address expressions are cloned unchanged.
+inline bool boundedProgramExtent(OpFoldResult extent, int64_t limit) {
+  if (auto value = getConstantIntValue(extent))
+    return *value >= 0 && *value <= limit;
+  Value value = cast<Value>(extent);
+  if (auto clamp = value.getDefiningOp<arith::MaxSIOp>()) {
+    if (!isInt(clamp.getRhs(), 0))
+      return false;
+    auto upper = clamp.getLhs().getDefiningOp<arith::MinSIOp>();
+    if (upper && integer(upper.getRhs()) && *integer(upper.getRhs()) <= limit &&
+        *integer(upper.getRhs()) >= 0)
+      return true;
+  }
+  auto sub = value.getDefiningOp<arith::SubIOp>();
+  Value bound = tileExtentBound(value);
+  return sub && bound && boundedTileExtent(value, sub.getRhs(), bound, limit);
+}
+
+inline bool initializesPartialRectangle(Value condition,
+                                        ArrayRef<OpFoldResult> sizes,
+                                        MemRefType tile) {
+  SmallVector<Value> predicates{condition};
+  for (unsigned i = 0; i < predicates.size(); ++i)
+    if (auto either = predicates[i].getDefiningOp<arith::OrIOp>()) {
+      predicates.push_back(either.getLhs());
+      predicates.push_back(either.getRhs());
+    }
+  for (unsigned dim = 0; dim < sizes.size(); ++dim) {
+    if (getConstantIntValue(sizes[dim]) == tile.getDimSize(dim))
+      continue;
+    if (!llvm::any_of(predicates, [&](Value value) {
+          auto cmp = value.getDefiningOp<arith::CmpIOp>();
+          return cmp && cmp.getPredicate() == arith::CmpIPredicate::slt &&
+                 OpFoldResult(cmp.getLhs()) == sizes[dim] &&
+                 isInt(cmp.getRhs(), tile.getDimSize(dim));
+        }))
+      return false;
+  }
+  return true;
+}
+
 // A loopless program is kept whole: its stores and tensor operations are not
 // remapped to input shapes. Selection is restricted by transport/lifetime
 // capabilities, not by the identity of its arithmetic operations.
@@ -112,10 +154,16 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
                                        EffectInventory &inventory) {
   if (!inventory.loops.empty() || !inventory.metadataLoads.empty())
     return "program_unmodelled_memory_dependency";
-  // The current materializer has one completion boundary. Keep this physical
-  // limitation explicit until relevant-reader completion supports more stores.
-  if (inventory.stores.size() != 1)
-    return "program_multiple_completion_stores";
+  if (inventory.stores.empty())
+    return "program_missing_completion_store";
+  SmallVector<Value> outputs;
+  for (auto store : inventory.stores) {
+    auto view = accessView(store.getDest());
+    if (!view || store->getParentOp() != func ||
+        !layout.isPublic(view.getSource()))
+      return "program_unmodelled_output_access";
+    outputs.push_back(view.getSource());
+  }
   SmallVector<memref::CopyOp> selected;
   MemRefType tile;
   for (auto copy : inventory.copies) {
@@ -132,12 +180,14 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   if (!validTile(tile, selected.size()))
     return "program_unsupported_selected_tile";
   AccessRoles roles;
-  auto reason = deriveAccessRoles(func, layout, AccessSchedule::Program, selected,
-                                 inventory.stores.front(), {}, {}, {}, tile, roles);
+  auto reason =
+      deriveAccessRoles(func, layout, AccessSchedule::Program, selected,
+                        inventory.stores.back(), {}, {}, {}, tile, roles);
   if (!reason.empty())
     return reason;
   llvm::SmallPtrSet<Operation *, 16> accounted;
   SmallVector<scf::IfOp> padding;
+  SmallVector<memref::CopyOp> preservePadding;
   for (auto copy : selected) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
@@ -155,18 +205,20 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       return "program_unsupported_transfer_layout";
     auto sizes = src.getMixedSizes();
     if (sizes.size() != 2 || sizes != dst.getMixedSizes() ||
-        getConstantIntValue(sizes[1]) != tile.getDimSize(1) ||
+        !boundedProgramExtent(sizes[0], tile.getDimSize(0)) ||
+        !boundedProgramExtent(sizes[1], tile.getDimSize(1)) ||
         src.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
         dst.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
         src.getStaticStrides() != ArrayRef<int64_t>{1, 1} ||
         dst.getStaticStrides() != ArrayRef<int64_t>{1, 1})
       return "program_unproved_live_rectangle";
     Value live = dyn_cast<Value>(sizes[0]);
-    auto sub = live ? live.getDefiningOp<arith::SubIOp>() : arith::SubIOp();
-    Value bound = live ? tileExtentBound(live) : Value();
-    if (!sub || !bound || !programAddress(live, func, layout) ||
-        !boundedTileExtent(live, sub.getRhs(), bound, tile.getDimSize(0)))
-      return "program_unproved_live_rectangle";
+    for (OpFoldResult size : sizes)
+      if (auto value = dyn_cast<Value>(size))
+        if (!programAddress(value, func, layout))
+          return "program_unproved_live_rectangle";
+    if (llvm::is_contained(outputs, base.getSource()))
+      return "unproved_pointer_overlap";
     bufferization::ToTensorOp tensor;
     scf::IfOp fillGuard;
     for (Operation *user : alloc->getUsers()) {
@@ -196,16 +248,59 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     // live values; a tensor read before the copy observes the initialization.
     if (!initializationPrecedesRead(fillGuard, copy, tensor))
       return "program_unproved_initialization_order";
-    if (!hasUnobservableRowPadding(tensor, live, func))
-      return "program_observable_or_unproved_padding";
+    // Preserve initialization when reductions or other users can observe it.
+    // The normalizer reconstructs the same initialized tensor, not a new
+    // divisibility premise or an unproved zero-padding assumption.
+    if (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
+        !hasUnobservableRowPadding(tensor, live, func)) {
+      if (!initializesPartialRectangle(fillGuard.getCondition(), sizes, tile))
+        return "program_unproved_padding";
+      preservePadding.push_back(copy);
+    }
     padding.push_back(fillGuard);
     for (Operation *op : {copy.getOperation(), alloc.getOperation(),
                           tensor.getOperation()})
       accounted.insert(op);
   }
-  // No unaccounted write/read may be crossed by prefetch. Pure tensor regions
-  // are retained verbatim; local side loads will need their own effect proof.
-  accounted.insert(inventory.stores.front());
+  // Unselected readonly copies stay on the vector side. No-alias and distinct
+  // output roots prevent prefetch from crossing a write to their GM sources.
+  // Their local initialization, copy and tensor view remain in original order.
+  for (auto copy : inventory.copies) {
+    if (llvm::is_contained(selected, copy))
+      continue;
+    auto src = accessView(copy.getSource());
+    auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+    auto alloc = dst ? dst.getSource().getDefiningOp<memref::AllocOp>()
+                     : memref::AllocOp();
+    if (!src || !layout.isPublic(src.getSource()) ||
+        llvm::is_contained(outputs, src.getSource()) || !alloc ||
+        copy->getParentOp() != func || alloc->getParentOp() != func)
+      return "program_unmodelled_side_input";
+    for (Operation *user : alloc->getUsers()) {
+      if (user == dst.getOperation())
+        continue;
+      if (auto tensor = dyn_cast<bufferization::ToTensorOp>(user)) {
+        if (tensor->getParentOp() != func || !copy->isBeforeInBlock(tensor))
+          return "program_unmodelled_side_input";
+        accounted.insert(tensor);
+      } else if (auto fill = dyn_cast<linalg::FillOp>(user)) {
+        auto guard = dyn_cast<scf::IfOp>(fill->getParentOp());
+        if (!guard || guard->getParentOp() != func || guard.getNumResults() ||
+            !guard.getElseRegion().empty() ||
+            std::distance(guard.getThenRegion().front().begin(),
+                          guard.getThenRegion().front().end()) != 2 ||
+            !guard->isBeforeInBlock(copy))
+          return "program_unmodelled_side_input";
+        accounted.insert(fill);
+        accounted.insert(guard);
+      } else
+        return "program_unmodelled_side_input";
+    }
+    accounted.insert(copy);
+    accounted.insert(alloc);
+  }
+  for (auto store : inventory.stores)
+    accounted.insert(store);
   if (!hasOnlyAccountedEffects(func, accounted))
     return "program_unmodelled_memory_dependency";
   OpBuilder builder(func.getContext());
@@ -214,6 +309,8 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   func->setAttr("l1_prefetch_ps.program", builder.getUnitAttr());
   for (auto copy : selected) {
     copy->setAttr("l1_prefetch_ps.load", builder.getUnitAttr());
+    if (llvm::is_contained(preservePadding, copy))
+      copy->setAttr("l1_prefetch_ps.preserve_padding", builder.getUnitAttr());
     auto alloc = copy.getTarget().getDefiningOp<memref::SubViewOp>().getSource();
     auto pointer = accessView(copy.getSource()).getSource();
     unsigned id = llvm::find(roles.inputs, pointer) - roles.inputs.begin();

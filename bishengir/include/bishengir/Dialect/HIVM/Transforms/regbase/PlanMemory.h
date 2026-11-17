@@ -567,6 +567,9 @@ MemPlanRegBase(MemPlanMode planMode, bool enableGlobalReuse,
   std::optional<SelectedSetCapacity>
   getSelectedSetCapacity(ArrayRef<Value> selectedBuffers) const;
 
+  /// Numeric UB failure from the attempted complete memory plan.
+  std::optional<std::pair<uint64_t, uint64_t>> getUBCapacityFailure() const;
+
   /// Get buffer2Offsets
   inline DenseMap<Value, SmallVector<uint64_t>> GetBuffer2Offsets() {
     return buffer2Offsets;
