@@ -1472,6 +1472,13 @@ def L1PrefetchBalanceSync
   let dependentDialects = ["hivm::HIVMDialect", "scf::SCFDialect"];
 }
 
+def L1PrefetchPrepareSSBUF : Pass<"l1-prefetch-prepare-ssbuf", "ModuleOp"> {
+  let summary = "Prepare opt-in SSBUF release and ready-first L1 delivery";
+  let constructor = "mlir::hivm::createL1PrefetchPrepareSSBUFPass()";
+  let dependentDialects = ["hivm::HIVMDialect", "scf::SCFDialect",
+    "arith::ArithDialect", "memref::MemRefDialect", "annotation::AnnotationDialect"];
+}
+
 def L1PrefetchConsumerHandoff
     : Pass<"l1-prefetch-consumer-handoff", "func::FuncOp"> {
   let summary = "Publish each program-split UB delivery after its own release";

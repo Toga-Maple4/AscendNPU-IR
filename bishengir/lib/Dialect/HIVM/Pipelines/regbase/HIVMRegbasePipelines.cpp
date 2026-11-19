@@ -117,7 +117,8 @@ hivmCVCommunicationPipeline(OpPassManager &pm,
 static void
 hivmIntraCoreSyncPipeline(OpPassManager &pm,
                           const HIVMPipelineOptions &hivmPipelineOptions) {
-  if (hivmPipelineOptions.enableHIVMGraphSyncSolver &&
+  if ((hivmPipelineOptions.enableHIVMGraphSyncSolver ||
+       (hivmPipelineOptions.enableProgramSplitMix && isL1PrefetchSSBUFEnabled())) &&
       !hivmPipelineOptions.enableHIVMInjectBarrierAllSync) {
     GraphSyncSolverOptions gssOptions;
     gssOptions.enableUnitFlag = hivmPipelineOptions.enableHIVMUnitFlagSync;
@@ -719,6 +720,9 @@ static void hivmPostBufferizationOptimizationPipeline(
         hivmPipelineOptions.setWorkspaceMultibuffer;
     pm.addPass(createCreatePreloadPass(preloadOpts));
   }
+  // The opt-in SSBUF pass reorders delivery before solving local dependencies.
+  if (hivmPipelineOptions.enableProgramSplitMix)
+    pm.addPass(createL1PrefetchPrepareSSBUFPass());
   // Intra-Core Auto-Sync passes (Inject-Sync, GSS)
   hivmIntraCoreSyncPipeline(pm, hivmPipelineOptions);
   if (hivmPipelineOptions.enableProgramSplitMix)

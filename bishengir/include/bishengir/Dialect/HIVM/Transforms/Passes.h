@@ -379,6 +379,8 @@ std::unique_ptr<Pass> createL1PrefetchMapProgramsPass();
 std::unique_ptr<Pass> createL1PrefetchMaterializePass();
 std::unique_ptr<Pass> createL1PrefetchBalanceSyncPass();
 std::unique_ptr<Pass> createL1PrefetchConsumerHandoffPass();
+std::unique_ptr<Pass> createL1PrefetchPrepareSSBUFPass();
+bool isL1PrefetchSSBUFEnabled();
 /// Distribute parallel loop work across hardware blocks.
 std::unique_ptr<Pass> createAutoBlockifyParallelLoopPass();
 

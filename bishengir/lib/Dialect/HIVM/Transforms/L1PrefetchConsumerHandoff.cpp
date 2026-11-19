@@ -7,6 +7,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/Support/CommandLine.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
@@ -16,6 +23,7 @@
 
 namespace mlir {
 #define GEN_PASS_DEF_L1PREFETCHCONSUMERHANDOFF
+#define GEN_PASS_DEF_L1PREFETCHPREPARESSBUF
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h.inc"
 } // namespace mlir
 
@@ -195,10 +203,17 @@ void refineHandoff(Handoff &handoff) {
     signal.erase();
 }
 
+#include "L1PrefetchSSBUF.h"
+
 struct L1PrefetchConsumerHandoffPass
     : impl::L1PrefetchConsumerHandoffBase<L1PrefetchConsumerHandoffPass> {
   void runOnOperation() override {
     auto func = getOperation();
+    if (func->hasAttr(kSSBUFProtocol)) {
+      if (failed(lowerSSBUFPublication(func)))
+        signalPassFailure();
+      return;
+    }
     if (!func->hasAttr("program_split.transformed") ||
         queryFuncCoreType(func) != TFuncCoreType::AIC ||
         !hacc::utils::isRegBasedArch(func->getParentOfType<ModuleOp>()))
@@ -227,3 +242,9 @@ struct L1PrefetchConsumerHandoffPass
 std::unique_ptr<Pass> mlir::hivm::createL1PrefetchConsumerHandoffPass() {
   return std::make_unique<L1PrefetchConsumerHandoffPass>();
 }
+
+std::unique_ptr<Pass> mlir::hivm::createL1PrefetchPrepareSSBUFPass() {
+  return std::make_unique<L1PrefetchPrepareSSBUFPass>();
+}
+
+bool mlir::hivm::isL1PrefetchSSBUFEnabled() { return enableSSBUFRelease; }

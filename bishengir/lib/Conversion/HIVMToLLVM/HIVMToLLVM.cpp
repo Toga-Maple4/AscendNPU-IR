@@ -166,6 +166,12 @@ struct ConvertHIVMToLLVM
       if (!isLLVMLoadStoreOnSsbuf(loadOp)) {
         return WalkResult::advance();
       };
+      // Annotation lowering runs before this conversion in the complete
+      // pipeline. The opt-in release protocol owns all of its SSBUF reads:
+      // retain polling semantics after its transient per-load marks disappear.
+      auto function = loadOp->getParentOfType<LLVM::LLVMFuncOp>();
+      if (function && function->hasAttr("program_split.ssbuf_release"))
+        loadOp.setVolatile_(true);
       auto markOpOpt = utils::getAnnotateOpWithAttr(loadOp, kMemrefExtVolatile);
       if (!markOpOpt.has_value()) {
         return WalkResult::advance();
