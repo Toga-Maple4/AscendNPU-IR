@@ -7,8 +7,7 @@
 // CHECK: #hivm.address_space<ssbuf>
 // CHECK: sync_block_wait[<CUBE>, <PIPE_S>, <PIPE_S>] flag = 2
 // CHECK: scf.while
-// CHECK: memref.load
-// CHECK: memref_ext.volatile
+// CHECK: llvm.load volatile
 // CHECK: sub_blockid = true
 // CHECK-LABEL: func.func @consumer_vector
 // CHECK: sync_block_set[<VECTOR>, <PIPE_S>, <PIPE_S>] flag = 2

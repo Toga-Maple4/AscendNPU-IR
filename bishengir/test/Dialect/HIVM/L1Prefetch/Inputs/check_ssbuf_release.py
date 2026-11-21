@@ -31,7 +31,7 @@ assert prepared.stdout.count('sync_block_wait[<CUBE>, <PIPE_S>, <PIPE_S>]') == 1
 assert prepared.stdout.count('sync_block_set[<VECTOR>, <PIPE_S>, <PIPE_S>]') == 1
 assert 'sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_V>]' in prepared.stdout
 assert 'sync_block_wait[<VECTOR>, <PIPE_MTE1>, <PIPE_MTE3>]' in prepared.stdout
-assert prepared.stdout.count('memref_ext.volatile') >= 6
+assert prepared.stdout.count('llvm.load volatile') == 8
 assert 'sync_event_slots' in prepared.stdout
 reject('unallocated fence', prepared.stdout, 'l1_ssbuf_stale_protocol')
 raw = run(prepared.stdout, ['--l1-prefetch-consumer-handoff'])
@@ -134,3 +134,19 @@ assert odd_result.stdout.count('test_odd_peer_payload') == 2
 # Both banks still notify the peer, independent of whether its payload ran.
 assert odd_result.stdout.count('sync_id = 16 : i64') >= 2
 print('Odd-grid guarded payload and unconditional peer notifications passed')
+
+# The terminal poll has no SSA users. Annotation lowering followed by greedy
+# rewriting used to delete it even though the service polls survived. Inspect
+# the generated AIC after that exact boundary, not just the polling-load total.
+optimized = run(source, flags + ['--hivm-graph-sync-solver=solver-version=v2',
+    '--l1-prefetch-consumer-handoff', '--annotation-lowering',
+    '--combine-ave-ops', '--canonicalize'])
+assert optimized.returncode == 0, optimized.stderr
+cube = optimized.stdout.split('func.func @consumer_handoff', 1)[1].split('func.func @consumer_vector', 1)[0]
+# Only the final drain is a top-level while; service polls are inside the stream.
+top_level = [line for line in cube.splitlines() if line.startswith('    ') and not line.startswith('     ') and 'scf.while' in line]
+assert len(top_level) == 1, 'missing terminal drain after annotation lowering/canonicalization'
+drain = cube[cube.rfind('scf.while'):]
+assert drain.count('llvm.load volatile') == 2, drain
+assert 'arith.andi' in drain and 'scf.condition' in drain, drain
+print('Terminal drain survives annotation lowering and greedy rewriting')

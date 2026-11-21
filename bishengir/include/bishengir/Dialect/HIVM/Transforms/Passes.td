@@ -1476,7 +1476,7 @@ def L1PrefetchPrepareSSBUF : Pass<"l1-prefetch-prepare-ssbuf", "ModuleOp"> {
   let summary = "Prepare opt-in SSBUF release and ready-first L1 delivery";
   let constructor = "mlir::hivm::createL1PrefetchPrepareSSBUFPass()";
   let dependentDialects = ["hivm::HIVMDialect", "scf::SCFDialect",
-    "arith::ArithDialect", "memref::MemRefDialect", "annotation::AnnotationDialect"];
+    "arith::ArithDialect", "memref::MemRefDialect", "annotation::AnnotationDialect", "LLVM::LLVMDialect"];
 }
 
 def L1PrefetchConsumerHandoff

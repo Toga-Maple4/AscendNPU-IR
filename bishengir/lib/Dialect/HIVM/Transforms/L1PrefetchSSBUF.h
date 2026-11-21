@@ -102,10 +102,19 @@ Value ssbufPointer(OpBuilder &b, Location loc, Value address) {
   return b.create<PointerCastOp>(loc, type, address);
 }
 Value ssbufLoad(OpBuilder &b, Location loc, Value pointer) {
-  Value value = b.create<memref::LoadOp>(loc, pointer, ValueRange{});
-  auto mark = b.create<annotation::MarkOp>(loc, value);
-  mark->setAttr("memref_ext.volatile", b.getUnitAttr());
-  return value;
+  // This read observes another core. It must remain observable before generic
+  // canonicalization, including when the terminal poll's result is unused.
+  // An annotation on memref.load is insufficient: annotation lowering erases it
+  // before greedy dead-code elimination. Use the existing volatile LLVM load.
+  Value address = pointer.getDefiningOp<PointerCastOp>().getAddrs().front();
+  Value ptr = b.create<LLVM::IntToPtrOp>(
+      loc,
+      LLVM::LLVMPointerType::get(b.getContext(),
+                                 static_cast<unsigned>(AddressSpace::SSBUF)),
+      address);
+  auto load = b.create<LLVM::LoadOp>(loc, b.getI32Type(), ptr);
+  load.setVolatile_(true);
+  return load;
 }
 Value integer32(OpBuilder &b, Location loc, int64_t value) {
   return b.create<arith::ConstantIntOp>(loc, b.getI32Type(), value);
