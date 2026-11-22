@@ -10,6 +10,7 @@
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -72,7 +73,9 @@ struct L1PrefetchBalanceSyncPass
 
     SmallVector<scf::IfOp> syncIfs;
     func.walk([&](scf::IfOp ifOp) {
-      if (isSyncOnly(ifOp))
+      // After anchor cleanup an empty core's work guard may contain only
+      // events. It is its own boundary, not a sibling of earlier payload.
+      if (!ifOp->hasAttr(kL1PrefetchSyncGuard) && isSyncOnly(ifOp))
         syncIfs.push_back(ifOp);
     });
 
@@ -131,7 +134,8 @@ struct L1PrefetchBalanceSyncPass
     func.walk([&](scf::IfOp ifOp) {
       if (isa<scf::ForOp>(ifOp->getParentOp()) && !ifOp.elseBlock() &&
           ifOp.getNumResults() == 0 &&
-          containsSelectedOperation(ifOp, coreType.value()))
+          (ifOp->hasAttr(kL1PrefetchSyncGuard) ||
+           containsSelectedOperation(ifOp, coreType.value())))
         guardedWork.push_back(ifOp);
     });
     for (scf::IfOp workIf : guardedWork) {
@@ -150,6 +154,15 @@ struct L1PrefetchBalanceSyncPass
         insertAfter = set;
       }
     }
+
+    // The first solve still needs these boundaries for the late solve. The
+    // explicit InsertAnchorsAndBackup cleanup precedes the final balancing.
+    bool hasAnchors = false;
+    func.walk([&](AnchorOp) { hasAnchors = true; });
+    if (!hasAnchors)
+      func.walk([&](scf::IfOp guard) {
+        guard->removeAttr(kL1PrefetchSyncGuard);
+      });
   }
 };
 

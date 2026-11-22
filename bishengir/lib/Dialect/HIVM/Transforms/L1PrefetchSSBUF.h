@@ -270,7 +270,7 @@ LogicalResult collectSSBUFPair(ModuleOp module, SSBUFPair &pair) {
     pair.releasePipes.push_back(source);
     pair.releaseWaits.push_back(wait);
   }
-  pair.startupFlag = pair.handoff.release.getStaticFlagId()->getInt();
+  pair.startupFlag = pair.handoff.releases.front().getStaticFlagId()->getInt();
   for (auto wait : pair.releaseWaits) {
     int64_t flag = wait.getStaticFlagId()->getInt();
     SmallVector<SyncBlockSetOp> sets;

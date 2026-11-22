@@ -34,6 +34,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include <iterator>
+#include <map>
 #include <memory>
 
 #define DEBUG_TYPE "hivm-delayed-cross-core-gss"
@@ -783,6 +784,8 @@ void DelayedCrossCoreGSSPass::crossCoreGssRunOnOperation(
     options.enableBlockAllMode = true;
   }
   options.solverVersion = parseSyncSolverVersion(this->solverVersion);
+  options.resolveL1ReleaseFromPhysicalAccesses =
+      t.mixFuncOp->hasAttr("program_split.transformed");
 
   // Build the synthetic mix IR (consuming cube and vector translators in the
   // process) and hand its translators off so we can talk to live IR later.
@@ -1130,6 +1133,45 @@ void DelayedCrossCoreGSSPass::eraseOldIntraBlockSyncOps(func::FuncOp funcOp) {
   }
 }
 
+// New-L1's conditional skeleton is part of the delayed handoff. Diagnose a
+// missing/moved anchor before erasing any old synchronization, rather than
+// dereferencing a missing entry while rebuilding the mixed dependency graph.
+// This relies on IRTranslator registering every anchor in these validated
+// structured regions; filtering anchors there must preserve this invariant.
+static LogicalResult validateL1Anchors(const CVTripletKernels &triplet) {
+  using Path = SmallVector<std::pair<StringRef, unsigned>>;
+  using Anchors = std::map<int64_t, Path>;
+  auto collect = [](func::FuncOp function, Anchors &anchors) {
+    bool valid = true;
+    function.walk([&](hivm::AnchorOp anchor) {
+      Path path;
+      for (Operation *op = anchor; op->getParentOp() != function;
+           op = op->getParentOp()) {
+        path.emplace_back(op->getParentOp()->getName().getStringRef(),
+                          op->getParentRegion()->getRegionNumber());
+      }
+      valid &= anchors.emplace(anchor.getId(), std::move(path)).second;
+    });
+    return valid && !anchors.empty();
+  };
+  Anchors original, cube, vector;
+  // The interval consumer walks integer IDs, not map entries. Check adjacent
+  // keys using unsigned subtraction so malformed extreme IDs cannot overflow.
+  auto dense = [](const Anchors &anchors) {
+    for (auto it = std::next(anchors.begin()); it != anchors.end(); ++it)
+      if (static_cast<uint64_t>(it->first) -
+              static_cast<uint64_t>(std::prev(it)->first) != 1)
+        return false;
+    return true;
+  };
+  if (!collect(triplet.mixFuncOp, original) ||
+      !collect(triplet.cubeFuncOp, cube) ||
+      !collect(triplet.vectorFuncOp, vector) ||
+      !dense(original) || original != cube || original != vector)
+    return triplet.mixFuncOp->emitError("l1_delayed_sync_anchor_structure_mismatch");
+  return success();
+}
+
 void DelayedCrossCoreGSSPass::runOnOperation() {
   ModuleOp mod = getOperation();
   for (auto func : mod.getOps<func::FuncOp>())
@@ -1141,6 +1183,9 @@ void DelayedCrossCoreGSSPass::runOnOperation() {
 
   auto triplets = findTriplets(mod);
   for (CVTripletKernels &t : triplets) {
+    if (t.mixFuncOp->hasAttr("program_split.transformed") &&
+        failed(validateL1Anchors(t)))
+      return signalPassFailure();
     // Erase old intra-block sync ops.
     eraseOldIntraBlockSyncOps(t.mixFuncOp);
     eraseOldIntraBlockSyncOps(t.cubeFuncOp);

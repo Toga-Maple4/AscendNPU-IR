@@ -20,6 +20,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMInterfaces.h"
 #include "bishengir/Dialect/HIVM/Transforms/DistributedTransformUtils.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
 #include "bishengir/Dialect/HIVM/Transforms/TightlyCoupledBufferUtils.h"
 #include "bishengir/Dialect/HIVM/Utils/RegbaseUtils.h"
@@ -639,6 +640,15 @@ static bool shouldPreserveForSplit(Operation *op) {
   // the skeleton on both split sides while filtering the inner operations.
   if (isa<hivm::AnchorOp, LoopLikeOpInterface>(op))
     return true;
+  // New-L1 has guarded delivery/prefetch regions on only one core. Delayed
+  // GSS still needs their anchor skeleton on both sides after splitting.
+  if (isa<scf::IfOp>(op) &&
+      op->getParentOfType<func::FuncOp>()->hasAttr("program_split.transformed")) {
+    bool containsAnchor = false;
+    op->walk([&](hivm::AnchorOp) { containsAnchor = true; });
+    if (containsAnchor)
+      return true;
+  }
   if (auto scopeOp = dyn_cast<scope::ScopeOp>(op))
     return isPreloadScope(scopeOp);
   return false;
@@ -866,6 +876,26 @@ void SplitMixKernelPass::splitMixKernel(func::FuncOp &func) {
 
   // generate a Mix function declaration for host callers
   generateMixKernelDecl(func);
+
+  // Preserve the identity of the existing loop-level L1 work boundary, even
+  // on the core whose payload is removed. An arbitrary anchor-bearing if is
+  // only a structural shell, not permission to hoist its synchronization.
+  if (func->hasAttr("program_split.transformed"))
+    func.walk([&](scf::IfOp guard) {
+      if (!isa<scf::ForOp>(guard->getParentOp()) || guard.elseBlock() ||
+          guard.getNumResults())
+        return;
+      bool anchored = false, selected = false;
+      guard.walk([&](Operation *op) {
+        anchored |= isa<hivm::AnchorOp>(op);
+        selected |= isa<hivm::L12UBOp>(op) ||
+                    (isa<hivm::StoreOp>(op) &&
+                     (op->hasAttr("hivm.sync_memory_read_id") ||
+                      op->hasAttr("hivm.sync_memory_read_ids")));
+      });
+      if (anchored && selected)
+        guard->setAttr(kL1PrefetchSyncGuard, UnitAttr::get(func.getContext()));
+    });
 
   // clone the function and add mix-aic / mix-aiv post-fix name
   OpBuilder builder(func);

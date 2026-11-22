@@ -229,10 +229,13 @@ hivmCrossCoreAutoSyncPipeline(OpPassManager &pm,
   if (hivmPipelineOptions.disableAutoInjectBlockSync) {
     return;
   }
-  // Preserve the source New-L1 post-store completion dependency: delayed
-  // anchors are established before outlining and do not carry that dependency.
+  // New-L1 needs the physical UB aliases when choosing its release reader.
+  // Keep the opt-in SSBUF protocol on its existing completion boundary.
   if (hivmPipelineOptions.enableProgramSplitMix) {
-    hivmCrossCoreAutoSyncGSSPipeline(pm, hivmPipelineOptions, mode);
+    if (isL1PrefetchSSBUFEnabled())
+      hivmCrossCoreAutoSyncGSSPipeline(pm, hivmPipelineOptions, mode);
+    else
+      hivmDelayedCrossCoreAutoSyncGSSPipeline(pm, hivmPipelineOptions, mode);
   } else if (!hivmPipelineOptions.enableHIVMCrossCoreGSS) {
     hivmCrossCoreAutoSyncINJPipeline(pm, hivmPipelineOptions, mode);
   } else if (hivmPipelineOptions.enableHIVMDelayedCrossCoreGSS) {
@@ -514,6 +517,8 @@ static void hivmPreBufferizationOptimizationPipeline(
   if (hivmPipelineOptions.enableTritonKernelCompile)
     pm.nest<func::FuncOp>().addPass(createSplitMixedIfConditionalsPass());
   pm.addPass(createSplitMixKernelPass());
+  // Both release modes need early balancing. Only delayed SSBUF-off solving
+  // adds the second balance after anchor cleanup in STEP_2.
   if (hivmPipelineOptions.enableProgramSplitMix)
     pm.nest<func::FuncOp>().addPass(createL1PrefetchBalanceSyncPass());
   if (enableRegisteredPreloadHeuristics(hivmPipelineOptions)) {
@@ -705,6 +710,8 @@ static void hivmPostBufferizationOptimizationPipeline(
   // Cross-Core Auto-Sync passes STEP=2
   hivmCrossCoreAutoSyncPipeline(pm, hivmPipelineOptions,
                                 CrossCoreAutoSyncMode::CCGSS_STEP_2);
+  if (hivmPipelineOptions.enableProgramSplitMix && !isL1PrefetchSSBUFEnabled())
+    pm.nest<func::FuncOp>().addPass(createL1PrefetchBalanceSyncPass());
 
   // Lower hivm ops to loops
   pm.nest<func::FuncOp>().addPass(createHIVMLowerToLoopsPass());

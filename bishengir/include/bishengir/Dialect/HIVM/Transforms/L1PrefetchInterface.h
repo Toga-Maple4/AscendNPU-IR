@@ -17,6 +17,10 @@ namespace mlir::hivm {
 // Two consumer streams, each with two ping/pong banks.
 constexpr unsigned kL1BanksPerInput = 4;
 
+// Set before core filtering on anchored work guards. Both split copies retain
+// their handshake boundary; BalanceSync retires it after anchor cleanup.
+constexpr llvm::StringLiteral kL1PrefetchSyncGuard = "program_split.sync_guard";
+
 // Library declarations are not kernel entries. Additional definitions remain
 // ambiguous and are rejected by every consumer of the accepted entry.
 inline func::FuncOp getL1PrefetchPSEntry(ModuleOp module) {

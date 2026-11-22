@@ -43,7 +43,7 @@ struct Delivery {
 
 struct Handoff {
   scf::IfOp work;
-  SyncBlockWaitOp release;
+  SmallVector<SyncBlockWaitOp> releases;
   SmallVector<SyncBlockSetOp> ready;
   SmallVector<Delivery> deliveries;
   bool needsInactiveBranch = false;
@@ -70,7 +70,9 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
   SmallVector<SyncBlockWaitOp> releases;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto wait = dyn_cast<SyncBlockWaitOp>(op)) {
-      if (wait.getTpipeAttr().getPipe() == PIPE::PIPE_MTE3 &&
+      if ((wait.getTpipeAttr().getPipe() == PIPE::PIPE_MTE3 ||
+           (wait.getTpipeAttr().getPipe() == PIPE::PIPE_V &&
+            !isL1PrefetchSSBUFEnabled())) &&
           wait.getPipeAttr().getPipe() == PIPE::PIPE_MTE1)
         releases.push_back(wait);
     }
@@ -88,10 +90,10 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
     }
   }
   auto work = handoff.work;
-  if (releases.size() != 1 || !work || handoff.ready.empty())
+  if (releases.empty() || !work || handoff.ready.empty())
     return loop.emitError(
         "L1 consumer sync: missing paired release/readiness events");
-  handoff.release = releases.front();
+  handoff.releases = releases;
 
   // Consume the solver's dependency list; do not infer readiness from a kernel
   // kind or manufacture a V dependency for a consumer that only stores.
@@ -101,11 +103,18 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
            flag->getInt() >= 0 &&
            flag->getInt() < util::INTRA_BLOCK_FLAG_ID_OFFSET;
   };
-  if (!validFlag(handoff.release) ||
-      !handoff.release->isBeforeInBlock(work))
-    return loop.emitError("L1 consumer sync: invalid release event or ordering");
+  SmallVector<PIPE> releasePipes;
+  SmallVector<int64_t> flags;
+  for (auto release : handoff.releases) {
+    auto pipe = release.getTpipeAttr().getPipe();
+    if (!validFlag(release) || !release->isBeforeInBlock(work) ||
+        llvm::is_contained(releasePipes, pipe) ||
+        llvm::is_contained(flags, release.getStaticFlagId()->getInt()))
+      return loop.emitError("L1 consumer sync: invalid release event or ordering");
+    releasePipes.push_back(pipe);
+    flags.push_back(release.getStaticFlagId()->getInt());
+  }
   SmallVector<PIPE> pipes;
-  SmallVector<int64_t> flags{handoff.release.getStaticFlagId()->getInt()};
   for (auto ready : handoff.ready) {
     auto pipe = ready.getPipeAttr().getPipe();
     if (!validFlag(ready) || !work->isBeforeInBlock(ready) ||
@@ -171,10 +180,11 @@ void refineHandoff(Handoff &handoff) {
   // Shared A5 mapping with ordinary sync lowering. These are existing
   // allocated cross-core events, not new local flags or new dependencies.
   auto waitFor = [&](unsigned stream) {
-    builder.create<WaitIntraBlockImmInstrOp>(
-        handoff.release.getLoc(), static_cast<uint64_t>(PIPE::PIPE_MTE1),
-        util::intraBlockFlagForSubcore(
-            handoff.release.getStaticFlagId()->getInt(), stream));
+    for (auto release : handoff.releases)
+      builder.create<WaitIntraBlockImmInstrOp>(
+          release.getLoc(), static_cast<uint64_t>(PIPE::PIPE_MTE1),
+          util::intraBlockFlagForSubcore(
+              release.getStaticFlagId()->getInt(), stream));
   };
   auto publishFor = [&](unsigned stream) {
     for (auto signal : handoff.ready)
@@ -199,7 +209,8 @@ void refineHandoff(Handoff &handoff) {
     }
     builder.create<scf::YieldOp>(handoff.work.getLoc());
   }
-  handoff.release.erase();
+  for (auto release : handoff.releases)
+    release.erase();
   for (auto signal : handoff.ready)
     signal.erase();
 }

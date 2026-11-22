@@ -117,6 +117,10 @@ struct SyncSolverOptions {
   // Ignore non-anchor ops when building sync IR.
   bool ignoreNonAnchorOps{false};
 
+  // New-L1's early store IDs protect future allocation reuse. Only its delayed
+  // post-plan solve may replace those conservative reads with physical accesses.
+  bool resolveL1ReleaseFromPhysicalAccesses{false};
+
   // Skip unrolling anchor ops.
   bool skipUnrollingAnchorOps{true};
 

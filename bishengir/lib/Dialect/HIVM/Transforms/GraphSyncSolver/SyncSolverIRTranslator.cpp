@@ -732,7 +732,8 @@ IRTranslator::getDestinationStyleInterfaceOp(Operation *op,
   // busy even though it is not an SSA operand of the operation.  A matching
   // id on the operation and an annotation.mark names that buffer without
   // introducing physical synchronization into the IR.
-  if (options.isCrossCoreMode()) {
+  if (options.isCrossCoreMode() &&
+      !options.resolveL1ReleaseFromPhysicalAccesses) {
     auto ids = readIds(op);
     // All solver entry points validate before constructing translator IR.
     assert(succeeded(ids) && "sync-memory-read metadata must be validated");
