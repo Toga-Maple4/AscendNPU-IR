@@ -40,6 +40,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "bishengir/Dialect/HIVM/Transforms/TightlyCoupledBufferUtils.h"
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/Utils/WorklistBuilder.h"
@@ -208,6 +209,10 @@ static LogicalResult tryBranchSplit(scf::IfOp op, PatternRewriter &rewriter) {
           /*source=*/adjYields[i], chainMap));
     rewriter.create<scf::YieldOp>(loc, dummies);
 
+    // New-L1 initialization is balanced after core splitting. Both split
+    // shells retain its identity even when one contains synchronization only.
+    if (auto init = op->getAttr(kL1PrefetchInitGuard))
+      newIf->setAttr(kL1PrefetchInitGuard, init);
     newIf->setAttr(kBranchSplitDoneAttr, rewriter.getUnitAttr());
     return newIf;
   };
@@ -321,6 +326,8 @@ static LogicalResult tryCoreSplit(scf::IfOp op, PatternRewriter &rewriter) {
     }
     rewriter.create<scf::YieldOp>(loc, dummies);
 
+    if (auto init = op->getAttr(kL1PrefetchInitGuard))
+      coreIf->setAttr(kL1PrefetchInitGuard, init);
     coreIf->setAttr(kBranchSplitDoneAttr, rewriter.getUnitAttr());
     coreIf->setAttr(kCoreSplitDoneAttr, rewriter.getUnitAttr());
     if (wi.core == TCoreType::CUBE)

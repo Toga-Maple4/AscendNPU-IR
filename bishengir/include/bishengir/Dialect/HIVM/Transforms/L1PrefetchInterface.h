@@ -21,6 +21,18 @@ constexpr unsigned kL1BanksPerInput = 4;
 // their handshake boundary; BalanceSync retires it after anchor cleanup.
 constexpr llvm::StringLiteral kL1PrefetchSyncGuard = "program_split.sync_guard";
 
+// Normalization retains the original initialization of this selected input.
+// Materialization orders that initialization before bounded L1 delivery, then
+// removes this transient marker with the selected load.
+constexpr llvm::StringLiteral kL1PrefetchPreservePadding =
+    "program_split.preserve_padding";
+// The original AIV initialization precedes L1 delivery. Balance its solver
+// events for both consumers; it is not a loop-carried buffer-release channel.
+constexpr llvm::StringLiteral kL1PrefetchInitPair = "program_split.init_pair";
+constexpr llvm::StringLiteral kL1PrefetchInitGuard = "program_split.init_guard";
+constexpr llvm::StringLiteral kL1PrefetchInitDependency =
+    "program_split.init_dependency";
+
 // Library declarations are not kernel entries. Additional definitions remain
 // ambiguous and are rejected by every consumer of the accepted entry.
 inline func::FuncOp getL1PrefetchPSEntry(ModuleOp module) {

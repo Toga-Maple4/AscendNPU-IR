@@ -1,0 +1,1 @@
+// RUN: python3 %S/Inputs/check_l1_preserved_padding.py %S/../../lib/Template/lib/RegBase/Cube/l12ub_nd2nd.cpp

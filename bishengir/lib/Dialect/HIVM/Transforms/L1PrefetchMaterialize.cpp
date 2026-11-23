@@ -110,6 +110,8 @@ struct L1PrefetchMaterializePass
     SmallVector<memref::AllocOp> selectedAlloc(inputs);
     SmallVector<LoadOp> selectedLoads(inputs);
     SmallVector<bufferization::ToTensorOp> selectedTensor(inputs);
+    SmallVector<VBrcOp> selectedFill(inputs);
+    SmallVector<scf::IfOp> selectedInit(inputs);
     bool invalidSelection = false;
     SmallVector<StoreOp> vectorStores;
     Operation *physicalIdOp = nullptr;
@@ -169,11 +171,27 @@ struct L1PrefetchMaterializePass
             return signalPassFailure();
           }
           selectedTensor[id] = toTensor;
+        } else if (auto fill = dyn_cast<VBrcOp>(user)) {
+          if (selectedFill[id] || isa<ShapedType>(fill.getSrc().getType()) ||
+              fill.getDst() != selectedAlloc[id].getResult()) {
+            func.emitError("L1 pipeline error: invalid selected initialization");
+            return signalPassFailure();
+          }
+          selectedFill[id] = fill;
+          selectedInit[id] = dyn_cast<scf::IfOp>(fill->getParentOp());
         } else if (user != selectedMark[id].getOperation()) {
           func.emitError(
               "L1 pipeline error: selected input has an unsupported direct use");
           return signalPassFailure();
         }
+      }
+      if (selectedFill[id] &&
+          (!selectedLoads[id] ||
+           !selectedLoads[id]->hasAttr(kL1PrefetchPreservePadding) ||
+           !selectedInit[id] || selectedInit[id].getNumResults() ||
+           !selectedInit[id].getElseRegion().empty())) {
+        func.emitError("L1 pipeline error: lost selected padding initialization");
+        return signalPassFailure();
       }
       if (!selectedLoads[id] || !selectedTensor[id] ||
           selectedLoads[id]->getParentOfType<scope::ScopeOp>() != vectorScope) {
@@ -185,6 +203,22 @@ struct L1PrefetchMaterializePass
 
     auto loop = selectedLoad->getParentOfType<scf::ForOp>();
     auto condition = selectedLoad->getParentOfType<scf::IfOp>();
+    for (unsigned id = 0; id < inputs; ++id) {
+      if (!selectedFill[id])
+        continue;
+      Value pad = selectedFill[id].getSrc();
+      auto argument = dyn_cast<BlockArgument>(pad);
+      bool entryValue = pad.getDefiningOp<arith::ConstantOp>() ||
+                        (argument && argument.getOwner() == &func.front());
+      if (!independentConsumers || !entryValue ||
+          selectedInit[id]->getParentOp() != condition.getOperation() ||
+          !selectedInit[id]->isBeforeInBlock(selectedLoads[id]) ||
+          std::distance(selectedInit[id].getThenRegion().front().begin(),
+                        selectedInit[id].getThenRegion().front().end()) != 2) {
+        func.emitError("L1 pipeline error: lost original padding placement");
+        return signalPassFailure();
+      }
+    }
     unsigned stores = 0;
     if (condition)
       condition.walk([&](StoreOp store) {
@@ -268,9 +302,10 @@ struct L1PrefetchMaterializePass
     IRRewriter rewriter(func.getContext());
     Location loc = selectedLoad.getLoc();
     // The selected load already carries the live input rectangle proved by
-    // analysis. Only those rows can reach an observable output. Keep the full
-    // physical width and allocation, but do not deliver unobserved rows to UB.
-    SmallVector<OpFoldResult, 2> liveRows;
+    // analysis. Keep the physical allocation. Unobserved columns need no
+    // initialization; observable padding instead retains the original fill and
+    // bounds delivery to the live rectangle, rounded to a DMA block below.
+    SmallVector<OpFoldResult, 2> liveRows, liveCols;
     bool boundedRows = false;
     for (unsigned id = 0; id < inputs; ++id) {
       rewriter.setInsertionPoint(selectedLoads[id]);
@@ -282,6 +317,9 @@ struct L1PrefetchMaterializePass
         rows = memref::getMixedSize(
             rewriter, loc, selectedLoads[id].getSrc(), 0);
       liveRows.push_back(rows);
+      liveCols.push_back(selectedFill[id]
+          ? memref::getMixedSize(rewriter, loc, selectedLoads[id].getSrc(), 1)
+          : rewriter.getIndexAttr(transferShape[1]));
       boundedRows |= getConstantIntValue(rows) != transferShape[0];
     }
 
@@ -311,6 +349,7 @@ struct L1PrefetchMaterializePass
 
     rewriter.setInsertionPoint(independentConsumers ? condition.getOperation() : firstAllocation);
     SmallVector<memref::AllocOp> ubAlloc(inputs);
+    SmallVector<Value> ubCasts(inputs);
     SmallVector<annotation::MarkOp> replacementMark(inputs);
     for (unsigned id = 0; id < inputs; ++id) {
       ubAlloc[id] = rewriter.create<memref::AllocOp>(loc, ubType);
@@ -320,6 +359,7 @@ struct L1PrefetchMaterializePass
       replacementMark[id]->setAttrs(selectedMark[id]->getAttrs());
       Value ubCast = rewriter.create<memref::MemorySpaceCastOp>(
           loc, selectedType, ubAlloc[id]);
+      ubCasts[id] = ubCast;
       selectedTensor[id]->setOperand(0, ubCast);
     }
 
@@ -356,6 +396,7 @@ struct L1PrefetchMaterializePass
           mapping.map(selectedLoads[id].getSrc(), asTransferView(builder, *source));
           mapping.map(selectedAlloc[id].getResult(), staging);
           auto stagingLoad = cast<LoadOp>(builder.clone(*selectedLoads[id], mapping));
+          stagingLoad->removeAttr(kL1PrefetchPreservePadding);
           // PadNull copies only the live source rectangle. Keep the full bank
           // allocation/binding, but give the load an equal-shaped destination;
           // canonicalization may make a partial row count statically known.
@@ -430,6 +471,74 @@ struct L1PrefetchMaterializePass
         loc, loop.getInductionVar(), loop.getStep());
     Value hasNext = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::slt, nextIteration, loop.getUpperBound());
+    // The original vector fill must complete before the AIC overwrites the live
+    // rectangle. Keep its original condition and value; the shared solver sees
+    // this write to the very same UB allocation and owns the cross-core fence.
+    if (llvm::any_of(selectedFill, [](auto fill) { return bool(fill); })) {
+      // The initialization event is pair-wide. Compute the same predicate on
+      // AIC and both AIVs, never one consumer's padding predicate on behalf of
+      // its peer. Keep each predicate in its original active execution domain.
+      Value needsInitialization = rewriter.create<arith::ConstantIntOp>(loc, 0, 1);
+      for (unsigned stream = 0; stream < 2; ++stream) {
+        IRMapping mapping;
+        Value logical = physicalId;
+        if (stream)
+          logical = rewriter.create<arith::AddIOp>(loc, logical, runtimeHalfGrid);
+        if (logical.getType() != logicalId.getType())
+          logical = rewriter.create<arith::ExtSIOp>(loc, logicalId.getType(), logical);
+        mapping.map(logicalId, logical);
+        mapping.map(loop.getInductionVar(), loop.getInductionVar());
+        auto active = cloneDependency(condition.getCondition(), vectorScope,
+                                      mapping, rewriter);
+        if (failed(active)) return signalPassFailure();
+        auto needs = rewriter.create<scf::IfOp>(loc, rewriter.getI1Type(), *active, true);
+        {
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(&needs.getThenRegion().front());
+          Value partial = rewriter.create<arith::ConstantIntOp>(loc, 0, 1);
+          for (unsigned id = 0; id < inputs; ++id) {
+            if (!selectedFill[id]) continue;
+            auto predicate = cloneDependency(selectedInit[id].getCondition(),
+                                             vectorScope, mapping, rewriter);
+            if (failed(predicate)) return signalPassFailure();
+            partial = rewriter.create<arith::OrIOp>(loc, partial, *predicate);
+          }
+          rewriter.create<scf::YieldOp>(loc, partial);
+          rewriter.setInsertionPointToStart(&needs.getElseRegion().front());
+          Value no = rewriter.create<arith::ConstantIntOp>(loc, 0, 1);
+          rewriter.create<scf::YieldOp>(loc, no);
+        }
+        needsInitialization = rewriter.create<arith::OrIOp>(
+            loc, needsInitialization, needs.getResult(0));
+      }
+      // Carry the common predicate on the existing selected-storage mark.
+      // An early nested scf.if would be merged with the per-worker payload by
+      // canonicalization, losing the pair-wide execution domain before GSS.
+      auto mark = replacementMark.front();
+      mark.getValuesMutable().append(needsInitialization);
+      SmallVector<Attribute> keys;
+      if (auto oldKeys = mark.getKeysAttr())
+        llvm::append_range(keys, oldKeys.getValue());
+      keys.push_back(rewriter.getStringAttr(kL1PrefetchInitPair));
+      mark.setKeysAttr(rewriter.getArrayAttr(keys));
+      mark->moveBefore(condition);
+      auto initialize = rewriter.create<scf::IfOp>(loc, condition.getCondition(), false);
+      initialize->setAttr(kL1PrefetchInitGuard, rewriter.getUnitAttr());
+      OpBuilder::InsertionGuard insertionGuard(rewriter);
+      rewriter.setInsertionPointToStart(&initialize.getThenRegion().front());
+      IRMapping mapping;
+      for (unsigned id = 0; id < inputs; ++id) {
+        if (!selectedFill[id]) continue;
+        mapping.map(selectedAlloc[id].getResult(), ubCasts[id]);
+        for (Value operand : SmallVector<Value, 2>{selectedInit[id].getCondition(),
+                                                  selectedFill[id].getSrc()}) {
+          auto cloned = cloneDependency(operand, vectorScope, mapping, rewriter);
+          if (failed(cloned)) return signalPassFailure();
+          mapping.map(operand, *cloned);
+        }
+        rewriter.clone(*selectedInit[id], mapping);
+      }
+    }
     auto selectCurrentBank = rewriter.create<scf::IfOp>(
         loc, useBankZero, /*withElseRegion=*/true);
     for (unsigned bank = 0; bank < 2; ++bank) {
@@ -477,17 +586,34 @@ struct L1PrefetchMaterializePass
           Value source = l1Tiles[id][stream][bank];
           Value target = asTransferView(rewriter, ubAlloc[id].getResult());
           OpFoldResult rows = liveRows[id];
-          if (getConstantIntValue(rows) != transferShape[0]) {
+          OpFoldResult cols = liveCols[id];
+          if (getConstantIntValue(rows) != transferShape[0] ||
+              getConstantIntValue(cols) != transferShape[1]) {
             if (auto value = dyn_cast<Value>(rows)) {
               auto cloned = cloneDependency(value, vectorScope, mapping, rewriter);
               if (failed(cloned))
                 return signalPassFailure();
               rows = *cloned;
             }
+            if (auto value = dyn_cast<Value>(cols)) {
+              auto cloned = cloneDependency(value, vectorScope, mapping, rewriter);
+              if (failed(cloned)) return signalPassFailure();
+              cols = *cloned;
+            }
+            if (selectedFill[id]) {
+              // The ND helper encodes length and gaps in 32-byte units. Round
+              // the extent before forming both views so its row pitch remains
+              // the physical tile pitch, including for an unaligned live tail.
+              Value width = getValueOrCreateConstantIndexOp(rewriter, loc, cols);
+              Value unit = rewriter.create<arith::ConstantIndexOp>(
+                  loc, 256 / selectedType.getElementTypeBitWidth());
+              cols = rewriter.create<arith::MulIOp>(loc,
+                  rewriter.create<arith::CeilDivUIOp>(loc, width, unit), unit)
+                         .getResult();
+            }
             SmallVector<OpFoldResult> offsets(2, rewriter.getIndexAttr(0));
             SmallVector<OpFoldResult> strides(2, rewriter.getIndexAttr(1));
-            SmallVector<OpFoldResult> sizes{
-                rows, rewriter.getIndexAttr(selectedType.getDimSize(1))};
+            SmallVector<OpFoldResult> sizes{rows, cols};
             source = rewriter.create<memref::SubViewOp>(
                 loc, source, offsets, sizes, strides);
             target = rewriter.create<memref::SubViewOp>(
@@ -499,14 +625,41 @@ struct L1PrefetchMaterializePass
       }
     }
 
+    // ND DMA writes whole 32-byte blocks. Repair only a rounded-up tail when
+    // the original live width is unaligned; aligned widths execute no repair.
+    // The original full initialization already supplies all untouched padding.
+    for (unsigned id = 0; id < inputs; ++id) {
+      if (!selectedFill[id]) continue;
+      rewriter.setInsertionPoint(selectedLoads[id]);
+      Value cols = getValueOrCreateConstantIndexOp(rewriter, loc, liveCols[id]);
+      Value rows = getValueOrCreateConstantIndexOp(rewriter, loc, liveRows[id]);
+      Value unit = rewriter.create<arith::ConstantIndexOp>(
+          loc, 256 / selectedType.getElementTypeBitWidth());
+      Value rounded = rewriter.create<arith::MulIOp>(loc,
+          rewriter.create<arith::CeilDivUIOp>(loc, cols, unit), unit);
+      Value tail = rewriter.create<arith::SubIOp>(loc, rounded, cols);
+      Value zeroIndex = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      Value needsRepair = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::ne, tail, zeroIndex);
+      auto repair = rewriter.create<scf::IfOp>(loc, needsRepair, false);
+      rewriter.setInsertionPointToStart(&repair.getThenRegion().front());
+      Value dst = rewriter.create<memref::SubViewOp>(loc, ubCasts[id],
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(0), cols},
+          SmallVector<OpFoldResult>{rows, tail},
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(1), rewriter.getIndexAttr(1)});
+      rewriter.create<VBrcOp>(loc, TypeRange{},
+          selectedFill[id].getSrc(), dst);
+      rewriter.eraseOp(selectedInit[id]);
+    }
+
     // Nested analysis proves for each input that only the valid output rectangle
     // observes its tensor, through same-shape floating-point elementwise math.
     // Unused L1/UB lanes therefore need no zero fill or vector mask. Keep the
     // original arithmetic untouched, including on full-tile launches.
 
-    // The selected UB stays busy until the asynchronous MTE3 store has
-    // completed. CrossCoreGSS resolves this stable id and emits the physical
-    // MTE3 -> MTE1 handback before the next L1 -> UB overwrite.
+    // Keep the existing final-reader lifetime facts. The shared solver resolves
+    // the physical readers (including output reuse) before the next overwrite;
+    // the current-iteration initialization dependency is additional to this.
     for (unsigned id = 0; id < inputs; ++id)
       replacementMark[id]->setAttr(kSyncMemoryReadId,
                                    rewriter.getI32IntegerAttr(id));

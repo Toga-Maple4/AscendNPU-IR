@@ -18,6 +18,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
@@ -70,6 +71,7 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
   SmallVector<SyncBlockWaitOp> releases;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto wait = dyn_cast<SyncBlockWaitOp>(op)) {
+      if (wait->hasAttr(kL1PrefetchInitDependency)) continue;
       if ((wait.getTpipeAttr().getPipe() == PIPE::PIPE_MTE3 ||
            (wait.getTpipeAttr().getPipe() == PIPE::PIPE_V &&
             !isL1PrefetchSSBUFEnabled())) &&
@@ -221,15 +223,34 @@ struct L1PrefetchConsumerHandoffPass
     : impl::L1PrefetchConsumerHandoffBase<L1PrefetchConsumerHandoffPass> {
   void runOnOperation() override {
     auto func = getOperation();
+    auto retireInitializationFacts = [&] {
+      func.walk([&](Operation *op) { op->removeAttr(kL1PrefetchInitDependency); });
+      func.walk([&](annotation::MarkOp mark) {
+        if (!mark.getKeysAttr() ||
+            !mark.getDynamicAttrValue(kL1PrefetchInitPair)) return;
+        SmallVector<Attribute> keys;
+        SmallVector<Value> values;
+        for (auto [key, value] : llvm::zip(mark.getKeysAttr(), mark.getValues())) {
+          if (cast<StringAttr>(key).getValue() == kL1PrefetchInitPair) continue;
+          keys.push_back(key);
+          values.push_back(value);
+        }
+        mark.setKeysAttr(ArrayAttr::get(func.getContext(), keys));
+        mark.getValuesMutable().assign(values);
+      });
+    };
     if (func->hasAttr(kSSBUFProtocol)) {
       if (failed(lowerSSBUFPublication(func)))
         signalPassFailure();
+      retireInitializationFacts();
       return;
     }
     if (!func->hasAttr("program_split.transformed") ||
         queryFuncCoreType(func) != TFuncCoreType::AIC ||
-        !hacc::utils::isRegBasedArch(func->getParentOfType<ModuleOp>()))
+        !hacc::utils::isRegBasedArch(func->getParentOfType<ModuleOp>())) {
+      retireInitializationFacts();
       return;
+    }
 
     SmallVector<scf::ForOp> loops;
     func.walk([&](scf::ForOp loop) {
@@ -247,6 +268,7 @@ struct L1PrefetchConsumerHandoffPass
         return signalPassFailure();
     for (auto &handoff : handoffs)
       refineHandoff(handoff);
+    retireInitializationFacts();
   }
 };
 } // namespace

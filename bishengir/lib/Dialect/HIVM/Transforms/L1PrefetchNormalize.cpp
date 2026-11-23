@@ -76,6 +76,7 @@ struct PaddingReconstruction {
   bufferization::ToTensorOp tensor;
   linalg::FillOp fill;
   scf::IfOp guard;
+  bool sameBuffer = false;
 };
 struct Selection {
   scf::ForOp outer, inner;
@@ -363,6 +364,13 @@ LogicalResult checkPaddingReconstruction(func::FuncOp func,
     for (OpFoldResult size : dst.getMixedSizes())
       if (auto value = dyn_cast<Value>(size); value && !available(value))
         return handoffFailure(reason, "program_padding_unavailable_dependency");
+    // A computed padding scalar may depend on earlier AIV work or side-input
+    // loads. Do not clone that computation ahead of delivery. Keep the existing
+    // reconstruction in that case; constants and entry arguments are already
+    // available for initializing the original buffer before delivery.
+    Value pad = padding.fill.getInputs().front();
+    padding.sameBuffer = isa<BlockArgument>(pad) ||
+                         pad.getDefiningOp<arith::ConstantOp>();
     selection.preservedPadding.push_back(padding);
   }
   return success();
@@ -808,20 +816,29 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
   b.setInsertionPointToStart(&work.getThenRegion().front());
   IRMapping mapping;
   for (Operation *op : original) {
-    if (op->hasAttr("l1_prefetch_ps.padding"))
+    if (op->hasAttr("l1_prefetch_ps.padding")) {
+      if (llvm::any_of(selection.preservedPadding, [&](const auto &padding) {
+            return padding.sameBuffer && padding.guard == op;
+          }))
+        b.clone(*op, mapping);
       continue;
+    }
     if (op->hasAttr("l1_prefetch_ps.load")) {
       auto copy = cast<memref::CopyOp>(op);
       auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-      b.create<hivm::LoadOp>(
+      auto load = b.create<hivm::LoadOp>(
           loc, TypeRange{}, mapping.lookupOrDefault(copy.getSource()),
           dst.getSource(),
           hivm::PadModeAttr::get(func.getContext(), hivm::PadMode::PadNull),
           Value{});
+      if (llvm::any_of(selection.preservedPadding, [&](const auto &padding) {
+            return padding.sameBuffer && padding.copy == copy;
+          }))
+        load->setAttr(hivm::kL1PrefetchPreservePadding, b.getUnitAttr());
     } else if (auto tensor = dyn_cast<bufferization::ToTensorOp>(op)) {
       auto cloned = cast<bufferization::ToTensorOp>(b.clone(*op, mapping));
       for (auto paddingPlan : selection.preservedPadding) {
-        if (paddingPlan.tensor != tensor)
+        if (paddingPlan.sameBuffer || paddingPlan.tensor != tensor)
           continue;
         auto dst =
             paddingPlan.copy.getTarget().getDefiningOp<memref::SubViewOp>();

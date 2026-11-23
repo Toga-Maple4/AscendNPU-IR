@@ -10,16 +10,17 @@
 // SIDEALIAS: l1_prefetch_ps.reject_reason = "program_unmodelled_side_input"
 // PADDING: l1_prefetch_ps.reject_reason = "program_unproved_padding"
 // The main tile is staged; weight/bias copies and all original stores remain.
-// Reduction-visible padding is initialized and the exact live rectangle inserted.
+// Preserve the original conditional initialization before the staged load.
+// Do not rebuild the input tensor with extract/insert_slice.
 // CHECK: program_split.launch = {
 // CHECK-SAME: input_args = array<i32: 2>
 // CHECK-SAME: output_arg = 3 : i32
-// CHECK: hivm.hir.load
-// CHECK: bufferization.to_tensor
 // CHECK: scf.if
-// CHECK: linalg.fill
-// CHECK: tensor.extract_slice
-// CHECK: tensor.insert_slice
+// CHECK: linalg.fill {{.*}}outs({{.*}} : memref<8x2048xf32>)
+// CHECK: hivm.hir.load
+// CHECK-SAME: program_split.preserve_padding
+// CHECK: bufferization.to_tensor
+// CHECK-NOT: tensor.insert_slice
 // CHECK: linalg.reduce
 // CHECK: bufferization.materialize_in_destination
 // CHECK: bufferization.materialize_in_destination
@@ -135,3 +136,5 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
     return
   }
 }
+
+// RUN: python3 %S/Inputs/check_padding_value_scope.py %s bishengir-opt bishengir-compile %t.padding

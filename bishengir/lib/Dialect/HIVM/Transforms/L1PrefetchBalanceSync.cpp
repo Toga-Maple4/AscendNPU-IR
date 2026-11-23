@@ -71,11 +71,52 @@ struct L1PrefetchBalanceSyncPass
                       coreType.value() != TFuncCoreType::AIV))
       return;
 
+    // Initialization has no delivery in its body: it contains the original
+    // conditional AIV fills only. Keep endpoints outside each worker's payload
+    // predicate. A producer-supplied pair predicate may skip the fence only
+    // when neither active consumer needs initialization; both AIVs and the AIC
+    // use that same predicate. Without it, retain unconditional participation.
+    func.walk([&](scf::IfOp guard) {
+      if (!guard->hasAttr(kL1PrefetchInitGuard)) return;
+      Value pairCondition;
+      if (auto loop = guard->getParentOfType<scf::ForOp>())
+        for (auto mark : loop.getBody()->getOps<annotation::MarkOp>())
+          if (mark.getKeysAttr())
+            if (auto value = mark.getDynamicAttrValue(kL1PrefetchInitPair))
+              pairCondition = value;
+      SmallVector<Operation *> waits, sets;
+      guard.walk([&](Operation *op) {
+        if (isa<SyncBlockWaitOp>(op)) waits.push_back(op);
+        if (isa<SyncBlockSetOp>(op)) sets.push_back(op);
+      });
+      auto moveEndpoint = [&](Operation *op, Operation *anchor, bool before) {
+        op->setAttr(kL1PrefetchInitDependency, UnitAttr::get(func.getContext()));
+        if (!pairCondition) {
+          if (before) op->moveBefore(anchor);
+          else op->moveAfter(anchor);
+          return op;
+        }
+        OpBuilder builder(anchor);
+        if (!before) builder.setInsertionPointAfter(anchor);
+        auto paired = builder.create<scf::IfOp>(guard.getLoc(), pairCondition, false);
+        paired->setAttr(kL1PrefetchInitDependency, builder.getUnitAttr());
+        op->moveBefore(paired.getThenRegion().front().getTerminator());
+        return paired.getOperation();
+      };
+      for (Operation *wait : waits)
+        moveEndpoint(wait, guard, true);
+      Operation *after = guard;
+      for (Operation *set : sets)
+        after = moveEndpoint(set, after, false);
+    });
+
     SmallVector<scf::IfOp> syncIfs;
     func.walk([&](scf::IfOp ifOp) {
       // After anchor cleanup an empty core's work guard may contain only
       // events. It is its own boundary, not a sibling of earlier payload.
-      if (!ifOp->hasAttr(kL1PrefetchSyncGuard) && isSyncOnly(ifOp))
+      if (!ifOp->hasAttr(kL1PrefetchSyncGuard) &&
+          !ifOp->hasAttr(kL1PrefetchInitGuard) &&
+          !ifOp->hasAttr(kL1PrefetchInitDependency) && isSyncOnly(ifOp))
         syncIfs.push_back(ifOp);
     });
 
@@ -162,6 +203,7 @@ struct L1PrefetchBalanceSyncPass
     if (!hasAnchors)
       func.walk([&](scf::IfOp guard) {
         guard->removeAttr(kL1PrefetchSyncGuard);
+        guard->removeAttr(kL1PrefetchInitGuard);
       });
   }
 };

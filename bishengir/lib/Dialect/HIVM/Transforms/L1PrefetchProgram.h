@@ -257,8 +257,9 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     if (!initializationPrecedesRead(fillGuard, copy, tensor))
       return "program_unproved_initialization_order";
     // Preserve initialization when reductions or other users can observe it.
-    // The normalizer reconstructs the same initialized tensor, not a new
-    // divisibility premise or an unproved zero-padding assumption.
+    // Retain the original initialization and valid rectangle. Delivery must
+    // preserve its padding; no runtime divisibility premise or assumed pad
+    // value replaces that obligation.
     if (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
         !hasUnobservableRowPadding(tensor, live, func)) {
       if (!initializesPartialRectangle(fillGuard.getCondition(), sizes, tile,

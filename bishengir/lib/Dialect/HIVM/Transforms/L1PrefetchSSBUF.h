@@ -261,7 +261,8 @@ LogicalResult collectSSBUFPair(ModuleOp module, SSBUFPair &pair) {
   if (failed(collectHandoff(pair.cubeLoop, pair.handoff))) return failure();
   for (Operation &op : pair.cubeLoop.getBody()->without_terminator()) {
     auto wait = dyn_cast<SyncBlockWaitOp>(op);
-    if (!wait || wait.getPipeAttr().getPipe() != PIPE::PIPE_MTE1) continue;
+    if (!wait || wait->hasAttr(kL1PrefetchInitDependency) ||
+        wait.getPipeAttr().getPipe() != PIPE::PIPE_MTE1) continue;
     PIPE source = wait.getTpipeAttr().getPipe();
     if ((source != PIPE::PIPE_V && source != PIPE::PIPE_MTE3) ||
         !wait.getStaticFlagId() || !wait->isBeforeInBlock(pair.handoff.work) ||
