@@ -316,13 +316,13 @@ inline bool isPaddingIndependentElementwise(Operation *op,
 }
 
 // Padding is unobservable only when the selected tensor reaches the already
-// proved bounded output slice through same-shape, pure floating-point
+// proved bounded output slices through same-shape, pure floating-point
 // elementwise operations. Reject any cross-element, integer-conversion or
 // escaping use rather than assuming that the source padding can be discarded
 // for arbitrary kernels.
 inline bool hasUnobservablePadding(
-    bufferization::ToTensorOp input, tensor::ExtractSliceOp output,
-    bufferization::MaterializeInDestinationOp store, Operation *parent) {
+    bufferization::ToTensorOp input, ArrayRef<tensor::ExtractSliceOp> outputs,
+    ArrayRef<bufferization::MaterializeInDestinationOp> stores, Operation *parent) {
   auto tile = cast<RankedTensorType>(input.getResult().getType());
   SmallVector<Value> pending{input.getResult()};
   llvm::SmallPtrSet<Operation *, 16> seen;
@@ -330,10 +330,13 @@ inline bool hasUnobservablePadding(
   while (!pending.empty()) {
     Value value = pending.pop_back_val();
     for (Operation *user : value.getUsers()) {
-      if (user == output.getOperation()) {
+      auto output = dyn_cast<tensor::ExtractSliceOp>(user);
+      if (output && llvm::is_contained(outputs, output)) {
         if (output.getSource() != value ||
             !llvm::all_of(output.getResult().getUsers(), [&](Operation *use) {
-              return use == store.getOperation();
+              return llvm::any_of(stores, [&](auto store) {
+                return use == store.getOperation() && store.getSource() == output;
+              });
             }))
           return false;
         reachesOutput = true;
@@ -348,6 +351,14 @@ inline bool hasUnobservablePadding(
     }
   }
   return reachesOutput;
+}
+
+inline bool hasUnobservablePadding(
+    bufferization::ToTensorOp input, tensor::ExtractSliceOp output,
+    bufferization::MaterializeInDestinationOp store, Operation *parent) {
+  return hasUnobservablePadding(
+      input, ArrayRef<tensor::ExtractSliceOp>{output},
+      ArrayRef<bufferization::MaterializeInDestinationOp>{store}, parent);
 }
 
 // Recover a launch-visible extent from the same clamp proof used by ownership

@@ -69,8 +69,9 @@ std::string analyzeFlatInputs(
   unsigned inputs = copies.size();
   if (disallowed || inputs < 1 || allocs.size() != inputs ||
       tensors.size() != inputs || ifs.size() != inputs ||
-      views.size() != 2 * inputs + 1 || bases.size() != inputs + 1 ||
-      stores.size() != 1 || slices.size() != 1)
+      views.size() != 2 * inputs + stores.size() ||
+      bases.size() != inputs + stores.size() || stores.empty() ||
+      slices.empty())
     return "flat_unsupported_memory_or_control_flow";
   auto tile = allocs.front().getType();
   if (tile.getRank() != 1 || !tile.hasStaticShape() ||
@@ -94,7 +95,7 @@ std::string analyzeFlatInputs(
     return "flat_unproved_program_ownership";
   AccessRoles roles;
   auto roleError = deriveAccessRoles(func, layout, AccessSchedule::Flat, copies,
-                                     stores.front(), {}, {}, {}, tile, roles);
+                                     stores.back(), {}, {}, {}, tile, roles);
   if (!roleError.empty())
     return roleError;
   auto matchesView = [&](memref::SubViewOp view) {
@@ -112,17 +113,26 @@ std::string analyzeFlatInputs(
     return ty && ty.getRank() == 1 && ty.isDynamicDim(0) &&
            ty.getElementType() == tile.getElementType();
   };
-  auto out = stores.front().getDest().getDefiningOp<memref::SubViewOp>();
-  auto slice = slices.front();
-  if (!matchesView(out) || stores.front().getSource() != slice ||
-      slice.getSizes().size() != 1 || slice.getSizes().front() != size ||
-      slice.getStaticOffsets() != ArrayRef<int64_t>{0} ||
-      slice.getStaticStrides() != ArrayRef<int64_t>{1} ||
-      slice->getParentOp() != func || stores.front()->getParentOp() != func)
-    return "flat_unproved_store_partition";
   SmallVector<Value> pointers;
-  pointers.push_back(
-      out.getSource().getDefiningOp<memref::ReinterpretCastOp>().getSource());
+  llvm::SmallPtrSet<Operation *, 4> outputSlices;
+  for (auto store : stores) {
+    auto out = store.getDest().getDefiningOp<memref::SubViewOp>();
+    auto slice = store.getSource().getDefiningOp<tensor::ExtractSliceOp>();
+    if (!matchesView(out) || !slice ||
+        slice.getSizes().size() != 1 || slice.getSizes().front() != size ||
+        slice.getStaticOffsets() != ArrayRef<int64_t>{0} ||
+        slice.getStaticStrides() != ArrayRef<int64_t>{1} ||
+        slice->getParentOp() != func || store->getParentOp() != func)
+      return "flat_unproved_store_partition";
+    outputSlices.insert(slice);
+    Value pointer = out.getSource()
+                        .getDefiningOp<memref::ReinterpretCastOp>().getSource();
+    if (llvm::is_contained(pointers, pointer))
+      return "flat_unproved_disjoint_pointers";
+    pointers.push_back(pointer);
+  }
+  if (outputSlices.size() != slices.size())
+    return "flat_unproved_store_partition";
   for (auto copy : copies) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
@@ -166,7 +176,7 @@ std::string analyzeFlatInputs(
                        : arith::CmpIOp();
     if (!tensor || !cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
         cmp.getLhs() != size || !isInt(cmp.getRhs(), elements) ||
-        !hasUnobservablePadding(tensor, slice, stores.front(), func))
+        !hasUnobservablePadding(tensor, slices, stores, func))
       return "flat_observable_or_unproved_padding";
   }
   if (!hasStagingEffects(func, inventory, ifs))

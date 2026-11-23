@@ -147,7 +147,7 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     }
     if (auto store = dyn_cast<bufferization::MaterializeInDestinationOp>(op)) {
       ++stores;
-      // Representative output role only; every Program store is retained.
+      // Representative output role only; every proved completion store is retained.
       selection.store = store;
     }
     if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -168,7 +168,8 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     return handoffFailure(reason, "multiple inner markers");
   if (active != ((inner || loopless) ? 0u : 1u))
     return handoffFailure(reason, "unexpected active marker count");
-  if (!stores || (stores != 1 && selection.schedule != AccessSchedule::Program))
+  if (!stores || (stores != 1 && selection.schedule != AccessSchedule::Program &&
+                  selection.schedule != AccessSchedule::Flat))
     return handoffFailure(reason, "expected one completion store");
   for (auto copy : selection.loads) {
     Value target = copy.getTarget();
