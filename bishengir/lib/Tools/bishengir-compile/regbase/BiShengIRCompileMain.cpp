@@ -14,22 +14,22 @@
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
-#include "bishengir/Dialect/HIVM/Transforms/SelectedCapacity.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
-#include "bishengir/Tools/RetriablePassManager/RetriablePassManager.h"
-#include "llvm/Support/JSON.h"
-#include "bishengir/Tools/hivmc/Config.h"
-#include "bishengir/Tools/hivmc/HIVMC.h"
-#include "bishengir/Tools/hivmc/HIVMCA5.h"
+#include "bishengir/Dialect/HIVM/Transforms/SelectedCapacity.h"
 #include "bishengir/Pass/PassManager.h"
-#include "bishengir/Version/Version.h"
+#include "bishengir/Tools/RetriablePassManager/RetriablePassManager.h"
 #include "bishengir/Tools/Utils/Utils.h"
 #include "bishengir/Tools/bishengir-compile/BiShengIRCompile.h"
 #include "bishengir/Tools/bishengir-compile/regbase/PassPipeline.h"
 #include "bishengir/Tools/bishengir-compile/regbase/Utility.h"
-#include "mlir/Support/FileUtilities.h"
+#include "bishengir/Tools/hivmc/Config.h"
+#include "bishengir/Tools/hivmc/HIVMC.h"
+#include "bishengir/Tools/hivmc/HIVMCA5.h"
+#include "bishengir/Version/Version.h"
 #include "mlir/IR/AsmState.h"
+#include "mlir/Support/FileUtilities.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
@@ -228,7 +228,8 @@ static bool runMixedPipelines(ModuleOp mixedModule,
                            config, "BiShengSIMD");
 }
 
-LogicalResult handleSaveTemps(ModuleOp module, BiShengIRCompileMainConfig& config) {
+LogicalResult handleSaveTemps(ModuleOp module,
+                              BiShengIRCompileMainConfig &config) {
   TempDirectoriesStore tempDirsStore;
   std::string inputFile = "module.hivm.opt.mlir";
   std::string outputFile = config.getOutputFile();
@@ -243,95 +244,108 @@ LogicalResult handleSaveTemps(ModuleOp module, BiShengIRCompileMainConfig& confi
     }
     if (!llvm::sys::fs::exists(saveTempsDir))
       if (auto ec = llvm::sys::fs::create_directories(saveTempsDir)) {
-        llvm::errs() << "[ERROR] Failed to create save-temps directory: " << saveTempsDir << "\n";
+        llvm::errs() << "[ERROR] Failed to create save-temps directory: "
+                     << saveTempsDir << "\n";
         return failure();
       }
     llvm::sys::path::append(saveTempsDir, inputFile);
     std::string errorMessage;
     inputFileHandler = mlir::openOutputFile(saveTempsDir, &errorMessage);
     if (!inputFileHandler) {
-      llvm::errs() << "[ERROR] Failed to open save-temps file: " << errorMessage << "\n";
+      llvm::errs() << "[ERROR] Failed to open save-temps file: " << errorMessage
+                   << "\n";
       return failure();
     }
     inputFileHandler->keep();
   } else {
     inputFileHandler = getTempFile(inputFile, tempDirsStore);
     if (!inputFileHandler) {
-      llvm::dbgs() << "[ERROR] Failed to create temporary input file needed to run hivmc compile.\n";
+      llvm::dbgs() << "[ERROR] Failed to create temporary input file needed to "
+                      "run hivmc compile.\n";
       return failure();
     }
   }
   inputFile = inputFileHandler->outputFilename();
 
-  module.print(inputFileHandler->os(), mlir::OpPrintingFlags().enableDebugInfo(
-                                         config.getEnableSanitizer() ||
-                                         config.getEnableDebugInfo()));
+  module.print(inputFileHandler->os(),
+               mlir::OpPrintingFlags().enableDebugInfo(
+                   config.getEnableSanitizer() || config.getEnableDebugInfo()));
   inputFileHandler->os().flush();
   return success();
 }
 
-HIVMCMainConfig HIVMCFromBiShengIRConfig(BiShengIRCompileMainConfig& config) {
-    HIVMCMainConfig hivmcConfig;
+HIVMCMainConfig HIVMCFromBiShengIRConfig(BiShengIRCompileMainConfig &config) {
+  HIVMCMainConfig hivmcConfig;
 
-    /// TODO: add flag difference logic for hivmc and bishengir flags in Options.td
-    /// These flags are set manually due to mismatch in
-    /// HIVMCConfigCLOptions constructor and Options.td
-    ///
-    /// Options.td is used both by bishengir pipeline and hivmc pipeline,
-    /// So the flags which are both in bishengir pipeline and hivmc pipeline are just
-    /// copied from the BiShengIRCompileMainConfig through dispatch table
-    /// (which is generated in CompileOptionsGen.cpp)
-    /// P.S : the same problem is also on A3 pipeline, check the translation there
+  /// TODO: add flag difference logic for hivmc and bishengir flags in
+  /// Options.td These flags are set manually due to mismatch in
+  /// HIVMCConfigCLOptions constructor and Options.td
+  ///
+  /// Options.td is used both by bishengir pipeline and hivmc pipeline,
+  /// So the flags which are both in bishengir pipeline and hivmc pipeline are
+  /// just copied from the BiShengIRCompileMainConfig through dispatch table
+  /// (which is generated in CompileOptionsGen.cpp)
+  /// P.S : the same problem is also on A3 pipeline, check the translation there
 
-    /// A5-specific
-    hivmcConfig.autoVectorizeV2(false);
-    hivmcConfig.targetBackend(config.getTarget());
-    ///
+  /// A5-specific
+  hivmcConfig.autoVectorizeV2(false);
+  hivmcConfig.targetBackend(config.getTarget());
+  ///
 
-    hivmcConfig.limitAutoMultiBufferForLocalBuffer(true);
-    hivmcConfig.deterministicComputing(true);
-    hivmcConfig.simtOptimizationMode(1900101);
-    hivmcConfig.enableAutoCVBalance(true);
-    hivmcConfig.setUseDPX(true);
-    hivmcConfig.onlyRunHIVMPipeline(false);
+  hivmcConfig.limitAutoMultiBufferForLocalBuffer(true);
+  hivmcConfig.deterministicComputing(true);
+  hivmcConfig.simtOptimizationMode(1900101);
+  hivmcConfig.enableAutoCVBalance(true);
+  hivmcConfig.setUseDPX(true);
+  hivmcConfig.onlyRunHIVMPipeline(false);
 
-    hivmcConfig.appendBishengOptions(config.getAppendBishengOptions());
-    hivmcConfig.compileTriton(config.getEnableTritonKernelCompile());
-    hivmcConfig.compileTritonDialect(config.getEnableTritonIRCompile());
-    hivmcConfig.enableSimdSimtMixCompile(config.getEnableSimdSimtMixCompile());
-    hivmcConfig.enableSIMTOnly(config.getPureSimt());
-    hivmcConfig.enableSanitizer(config.getEnableSanitizer());
-    hivmcConfig.enableSIMTFastDiv(config.getEnableSIMTFastDiv());
-    hivmcConfig.enableDebugVariables(config.getEnableDebugVariables());
-    hivmcConfig.enableDebugInfo(config.getEnableDebugInfo());
-    hivmcConfig.saveTemps(config.getSaveTemps());
-    hivmcConfig.injectBarrierAllSync(config.getEnableHIVMInjectBarrierAllSync());
-    hivmcConfig.setExtraDeviceBCPaths(config.getLinkAicoreBitcode());
-    hivmcConfig.setDisableFMA(config.getDisableFMA());
-    hivmcConfig.setSaveLinkedIR(config.getSaveLinkedIR());
-    hivmcConfig.setNumWarps(config.getNumWarps());
-    hivmcConfig.setThreadsPerWarp(config.getThreadsPerWarp());
-    hivmcConfig.setSharedDynamicSize(config.getSharedMemDynamicSize());
-    hivmcConfig.simtStackLimit(config.getSimtStackLimit());
-    hivmcConfig.tritonMetadataOutput(config.getTritonMetadataOutput());
-    hivmcConfig.disableDecomposeReduction(config.getDisableDecomposeReduction());
-    hivmcConfig.disableReorderInstruction(config.getDisableReorderInstruction());
+  hivmcConfig.appendBishengOptions(config.getAppendBishengOptions());
+  hivmcConfig.compileTriton(config.getEnableTritonKernelCompile());
+  hivmcConfig.compileTritonDialect(config.getEnableTritonIRCompile());
+  hivmcConfig.enableSimdSimtMixCompile(config.getEnableSimdSimtMixCompile());
+  hivmcConfig.enableSIMTOnly(config.getPureSimt());
+  hivmcConfig.enableSanitizer(config.getEnableSanitizer());
+  hivmcConfig.enableSIMTFastDiv(config.getEnableSIMTFastDiv());
+  hivmcConfig.enableDebugVariables(config.getEnableDebugVariables());
+  hivmcConfig.enableDebugInfo(config.getEnableDebugInfo());
+  hivmcConfig.saveTemps(config.getSaveTemps());
+  hivmcConfig.injectBarrierAllSync(config.getEnableHIVMInjectBarrierAllSync());
+  hivmcConfig.setExtraDeviceBCPaths(config.getLinkAicoreBitcode());
+  hivmcConfig.setDisableFMA(config.getDisableFMA());
+  hivmcConfig.setSaveLinkedIR(config.getSaveLinkedIR());
+  hivmcConfig.setNumWarps(config.getNumWarps());
+  hivmcConfig.setThreadsPerWarp(config.getThreadsPerWarp());
+  hivmcConfig.setSharedDynamicSize(config.getSharedMemDynamicSize());
+  hivmcConfig.simtStackLimit(config.getSimtStackLimit());
+  hivmcConfig.tritonMetadataOutput(config.getTritonMetadataOutput());
+  hivmcConfig.disableDecomposeReduction(config.getDisableDecomposeReduction());
+  hivmcConfig.disableReorderInstruction(config.getDisableReorderInstruction());
 
-    if (hivmcConfig.getTritonGridDim().size() > 3) {
-        report_fatal_error(
-            "Invalid --simt-triton-grid: at most 3 elements allowed x,y,z\n");
-    }
-    hivmcConfig.setOutputFile(config.getOutputFile());
+  if (hivmcConfig.getTritonGridDim().size() > 3) {
+    report_fatal_error(
+        "Invalid --simt-triton-grid: at most 3 elements allowed x,y,z\n");
+  }
+  hivmcConfig.setOutputFile(config.getOutputFile());
 
-    StringTmpPath path(hivmcConfig.outputFile());
+  StringTmpPath path(hivmcConfig.outputFile());
 
-    // TODO: investigate if this check is redundant
-    llvm::cantFail(llvm::errorCodeToError(hivmcCanonicalizePath(path)));
-    hivmcConfig.setOutputFile(path.str().str());
-    return hivmcConfig;
+  // TODO: investigate if this check is redundant
+  llvm::cantFail(llvm::errorCodeToError(hivmcCanonicalizePath(path)));
+  hivmcConfig.setOutputFile(path.str().str());
+  return hivmcConfig;
 }
 
 } // namespace
+
+// Reuse the ordinary UB/fusion recovery in the MB-preserving admission attempt.
+// This changes tuning only; every caller retries from its pristine source IR.
+static bool advanceUBFusionRetry(BiShengIRCompileMainConfig &config) {
+  if (config.getVfFusionMode() != mlir::analysis::FusionMode::MaxParallel)
+    return false;
+  config.setVfFusionMode(mlir::analysis::FusionMode::AllOp);
+  config.increaseHfusionMaxBufferCountTuning(2);
+  return true;
+}
 
 static LogicalResult
 runOrdinaryRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig &config) {
@@ -405,13 +419,9 @@ runOrdinaryRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig &config) {
                                              config, "buildFinalHIVMPipelines");
     }
     if (!success) {
-      if (hasUboverflow &&
-          config.getVfFusionMode() == mlir::analysis::FusionMode::MaxParallel) {
+      if (hasUboverflow && advanceUBFusionRetry(config)) {
         LDBG("ub overflow detected at attempt "
              << (i + 1) << "/" << tryTimes << ", fallback with all-op mode");
-        config.setVfFusionMode(mlir::analysis::FusionMode::AllOp);
-        // increase max buffers by 2 in HFusion auto schedule
-        config.increaseHfusionMaxBufferCountTuning(2);
         collectedDiagnostics.clear();
         continue;
       }
@@ -426,7 +436,6 @@ runOrdinaryRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig &config) {
                                   regbase::buildBiShengHIRAVEToLLVMPipeline,
                                   config, "BiShengSIMD");
     }
-
 
     addBitcodeAttrsToModule(hirCompileMode, config.getExecutablePath(), config);
 
@@ -470,7 +479,8 @@ runOrdinaryRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig &config) {
 // New-L1 uses the active A5 lowering stages. The unrequested ordinary path
 // below retains Maple4's existing orchestration and fallback behavior.
 static LogicalResult
-runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) {
+runProgramSplitRegBasePipeline(ModuleOp mod,
+                               BiShengIRCompileMainConfig config) {
   MLIRContext *ctx = mod->getContext();
   auto &diagEngine = ctx->getDiagEngine();
   std::vector<std::unique_ptr<Diagnostic>> collectedDiagnostics;
@@ -505,10 +515,12 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
       candidateReason = "unsupported_target";
     } else {
       candidateModule = OwningOpRef<ModuleOp>(mod.clone());
-      if (failed(runPipeline(*candidateModule,
-          [](mlir::PassManager &pm) {
-            pm.addPass(hivm::createL1PrefetchAnalyzePass());
-          }, config, "L1-semantic-analysis")))
+      if (failed(runPipeline(
+              *candidateModule,
+              [](mlir::PassManager &pm) {
+                pm.addPass(hivm::createL1PrefetchAnalyzePass());
+              },
+              config, "L1-semantic-analysis")))
         return failure();
       auto entry = hivm::getL1PrefetchPSEntry(*candidateModule);
       if (!entry) {
@@ -520,10 +532,11 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
           std::string interfaceReason;
           auto targetSpec = hacc::utils::getNPUTargetSpecAttr(
               entry.getContext(), requestedConfig.getTarget(), entry.getLoc());
-          auto contract = hivm::getL1PrefetchPSLaunchContract(
-              entry, targetSpec, interfaceReason);
+          auto contract = hivm::getL1PrefetchPSLaunchContract(entry, targetSpec,
+                                                              interfaceReason);
           if (failed(contract)) {
-            if (interfaceReason.empty()) return failure();
+            if (interfaceReason.empty())
+              return failure();
             if (interfaceReason != "l1_reservation_exceeds_capacity") {
               entry.emitError("L1 pipeline error: ") << interfaceReason;
               return failure();
@@ -534,17 +547,21 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
             candidateRuntimeContract = *contract;
             auto external = hivm::getL1PrefetchPSExternalContract(entry);
             if (failed(external)) {
-              entry.emitError("could not derive the accepted external launch contract");
+              entry.emitError(
+                  "could not derive the accepted external launch contract");
               return failure();
             }
             candidateExternalContract = *external;
-            candidateProof = entry->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
+            candidateProof =
+                entry->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
             candidateReason = "accepted";
           }
         } else {
-          auto reason = entry->getAttrOfType<StringAttr>("l1_prefetch_ps.reject_reason");
+          auto reason =
+              entry->getAttrOfType<StringAttr>("l1_prefetch_ps.reject_reason");
           if (!reason) {
-            entry.emitError("L1 pipeline error: semantic analysis produced no outcome");
+            entry.emitError(
+                "L1 pipeline error: semantic analysis produced no outcome");
             return failure();
           }
           candidateReason = reason.getValue().str();
@@ -556,7 +573,8 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
   if (requestProgramSplit && !candidateAccepted) {
     llvm::errs() << "[program-split] reject: " << candidateReason << "\n";
     if (candidateReason == "preexisting_program_split_plan") {
-      mod.emitError("L1 pipeline error: source-supplied split plan is not trusted");
+      mod.emitError(
+          "L1 pipeline error: source-supplied split plan is not trusted");
       return failure();
     }
   }
@@ -583,35 +601,37 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
           else
             json.attribute("compute_score", nullptr);
         });
-        json.attribute("kind", acceptedProgramSplit ? "split_mix_half_grid" : "ordinary");
+        json.attribute("kind", acceptedProgramSplit ? "split_mix_half_grid"
+                                                    : "ordinary");
         if (acceptedProgramSplit) {
           // One serializer for all runtime contract kinds. Physical realization
           // continues to consume its internal dictionary, never this sidecar.
-          std::function<void(mlir::Attribute)> writeValue = [&](mlir::Attribute value) {
-            if (auto boolean = dyn_cast<BoolAttr>(value))
-              json.value(boolean.getValue());
-            else if (auto integer = dyn_cast<IntegerAttr>(value))
-              json.value(integer.getInt());
-            else if (auto string = dyn_cast<StringAttr>(value))
-              json.value(string.getValue());
-            else if (auto array = dyn_cast<ArrayAttr>(value)) {
-              json.array([&] {
-                for (mlir::Attribute item : array)
-                  writeValue(item);
-              });
-            } else if (auto dictionary = dyn_cast<DictionaryAttr>(value)) {
-              json.object([&] {
-                for (NamedAttribute item : dictionary) {
-                  json.attributeBegin(item.getName().strref());
-                  writeValue(item.getValue());
-                  json.attributeEnd();
+          std::function<void(mlir::Attribute)> writeValue =
+              [&](mlir::Attribute value) {
+                if (auto boolean = dyn_cast<BoolAttr>(value))
+                  json.value(boolean.getValue());
+                else if (auto integer = dyn_cast<IntegerAttr>(value))
+                  json.value(integer.getInt());
+                else if (auto string = dyn_cast<StringAttr>(value))
+                  json.value(string.getValue());
+                else if (auto array = dyn_cast<ArrayAttr>(value)) {
+                  json.array([&] {
+                    for (mlir::Attribute item : array)
+                      writeValue(item);
+                  });
+                } else if (auto dictionary = dyn_cast<DictionaryAttr>(value)) {
+                  json.object([&] {
+                    for (NamedAttribute item : dictionary) {
+                      json.attributeBegin(item.getName().strref());
+                      writeValue(item.getValue());
+                      json.attributeEnd();
+                    }
+                  });
+                } else {
+                  llvm::report_fatal_error(
+                      "unsupported external program-split attribute");
                 }
-              });
-            } else {
-              llvm::report_fatal_error(
-                  "unsupported external program-split attribute");
-            }
-          };
+              };
           for (NamedAttribute item : candidateExternalContract) {
             json.attributeBegin(item.getName().strref());
             writeValue(item.getValue());
@@ -619,13 +639,17 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
           }
           json.attribute("target", programSplitTarget);
         } else {
-          json.attribute("reason", candidateAccepted ? "ordinary_compiled" : candidateReason);
+          json.attribute("reason", candidateAccepted ? "ordinary_compiled"
+                                                     : candidateReason);
         }
         json.attributeObject("compile_options", [&] {
           json.attribute("enable_vf_fusion", config.getEnableVFFusion());
-          json.attribute("disable_vf_reachable_check", config.getDisableVFReachableCheck());
-          json.attribute("hfusion_max_buffer_count_tuning", config.getHfusionMaxBufferCountTuning());
-          json.attribute("enable_auto_multi_buffer", config.getEnableAutoMultiBuffer());
+          json.attribute("disable_vf_reachable_check",
+                         config.getDisableVFReachableCheck());
+          json.attribute("hfusion_max_buffer_count_tuning",
+                         config.getHfusionMaxBufferCountTuning());
+          json.attribute("enable_auto_multi_buffer",
+                         config.getEnableAutoMultiBuffer());
         });
       });
       result << "\n";
@@ -638,11 +662,12 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     return success();
   };
 
-
   auto handlerID = diagEngine.registerHandler([&](Diagnostic &diag) {
-    collectedDiagnostics.push_back(std::make_unique<Diagnostic>(std::move(diag)));
+    collectedDiagnostics.push_back(
+        std::make_unique<Diagnostic>(std::move(diag)));
   });
-  auto runHIRAttempt = [&](ModuleOp attempt, BiShengIRCompileMainConfig &options) {
+  auto runHIRAttempt = [&](ModuleOp attempt,
+                           BiShengIRCompileMainConfig &options) {
     switch (getCompileFlow(options)) {
     case CompileFlow::Mixed:
       return runMixedPipelines(attempt, options);
@@ -667,7 +692,8 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
         continue;
       std::string message = diag.str();
       StringRef text(message);
-      if (text == "L1 pipeline error: ping/pong reservation exceeds target L1 capacity") {
+      if (text == "L1 pipeline error: ping/pong reservation exceeds target L1 "
+                  "capacity") {
         capacity = true;
         continue;
       }
@@ -686,7 +712,8 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     return capacity;
   };
   auto installResult = [&](OwningOpRef<ModuleOp> &attempt) {
-    (*attempt)->removeAttr("hivm.defer_memory_fallback");
+    (*attempt)->removeAttr("hivm.preserve_multibuffer");
+    (*attempt)->removeAttr("hivm.memory_plan_initial_attempts");
     mod.erase();
     mod = attempt.release();
     collectedDiagnostics.clear();
@@ -695,30 +722,49 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
   // true: compiled; false: an understood rejection permits ordinary fallback;
   // failure: an unexpected compiler error that must remain visible.
   auto tryBeforeMemoryFallback = [&]() -> FailureOr<bool> {
-    llvm::errs() << "[program-split] trying ordinary MB before memory fallback\n";
-    OwningOpRef<ModuleOp> ordinary(mod.clone());
-    (*ordinary)->setAttr("hivm.defer_memory_fallback", UnitAttr::get(ctx));
-    ordinary->walk([](func::FuncOp func) {
-      func->removeAttr("program_split.memory_result");
-    });
-    if (runHIRAttempt(*ordinary, config)) {
-      installResult(ordinary);
-      return true;
-    }
-    if (!capacityOnlyFailure(0))
-      return failure();
+    llvm::errs() << "[program-split] trying ordinary MB with reuse and fusion "
+                    "recovery\n";
+    // Exhaust ordinary recovery while retaining MB. The pristine module and
+    // requested options remain untouched for the subsequent split/MB-off paths.
+    BiShengIRCompileMainConfig ordinaryConfig = config;
     bool ordinaryUBFailure = false;
-    ordinary->walk([&](func::FuncOp func) {
-      auto record = func->getAttrOfType<DictionaryAttr>("hivm.memory_failure");
-      if (!record)
-        return;
-      auto space = record.getAs<StringAttr>("space");
-      auto required = record.getAs<IntegerAttr>("required_bits");
-      auto capacity = record.getAs<IntegerAttr>("capacity_bits");
-      ordinaryUBFailure |= space && space.getValue() == "UB" && required &&
-                           capacity && capacity.getInt() > 0 &&
-                           required.getInt() > capacity.getInt();
-    });
+    const int attempts = ordinaryConfig.getEnableTuningMode() ? 1 : 2;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+      OwningOpRef<ModuleOp> ordinary(mod.clone());
+      (*ordinary)->setAttr("hivm.preserve_multibuffer", UnitAttr::get(ctx));
+      ordinary->walk([](func::FuncOp func) {
+        func->removeAttr("program_split.memory_result");
+      });
+      const size_t diagnosticStart = collectedDiagnostics.size();
+      if (runHIRAttempt(*ordinary, ordinaryConfig)) {
+        installResult(ordinary);
+        config = ordinaryConfig;
+        return true;
+      }
+      if (!capacityOnlyFailure(diagnosticStart))
+        return failure();
+      ordinaryUBFailure = false;
+      ordinary->walk([&](func::FuncOp func) {
+        auto record =
+            func->getAttrOfType<DictionaryAttr>("hivm.memory_failure");
+        if (!record)
+          return;
+        auto space = record.getAs<StringAttr>("space");
+        auto required = record.getAs<IntegerAttr>("required_bits");
+        auto capacity = record.getAs<IntegerAttr>("capacity_bits");
+        ordinaryUBFailure |= space && space.getValue() == "UB" && required &&
+                             capacity && capacity.getInt() > 0 &&
+                             required.getInt() > capacity.getInt();
+      });
+      if (ordinaryUBFailure && attempt + 1 < attempts &&
+          advanceUBFusionRetry(ordinaryConfig)) {
+        llvm::errs()
+            << "[program-split] retrying ordinary MB with all-op fusion\n";
+        collectedDiagnostics.resize(diagnosticStart);
+        continue;
+      }
+      break;
+    }
     if (!candidateAccepted || !ordinaryUBFailure)
       return false;
 
@@ -726,19 +772,22 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     // is not changed by their effects on canonicalization or use counts.
     size_t probeStart = collectedDiagnostics.size();
     OwningOpRef<ModuleOp> probe(candidateModule->clone());
-    (*probe)->setAttr("hivm.defer_memory_fallback", UnitAttr::get(ctx));
-    bool probeSuccess = runHIRAttempt(*probe, config);
+    (*probe)->setAttr("hivm.preserve_multibuffer", UnitAttr::get(ctx));
+    bool probeSuccess = runHIRAttempt(*probe, ordinaryConfig);
     if (!probeSuccess && !capacityOnlyFailure(probeStart))
       return failure();
     bool hasUBFailureAndSelectedMultibuffering = false;
     for (auto func : probe->getOps<func::FuncOp>()) {
-      auto result = func->getAttrOfType<DictionaryAttr>("program_split.memory_result");
+      auto result =
+          func->getAttrOfType<DictionaryAttr>("program_split.memory_result");
       auto proof = func->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
       if (!result || proof != candidateProof)
         continue;
-      if (failed(hivm::verifyL1PrefetchPSRealizationRoles(func, candidateRuntimeContract)))
+      if (failed(hivm::verifyL1PrefetchPSRealizationRoles(
+              func, candidateRuntimeContract)))
         return failure();
-      auto inputs = candidateRuntimeContract.getAs<DenseI32ArrayAttr>("input_args");
+      auto inputs =
+          candidateRuntimeContract.getAs<DenseI32ArrayAttr>("input_args");
       auto capacity = hivm::SelectedSetCapacity::decode(result, inputs.size());
       auto required = result.getAs<IntegerAttr>("ub_required_bits");
       auto available = result.getAs<IntegerAttr>("ub_capacity_bits");
@@ -766,14 +815,19 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     OwningOpRef<ModuleOp> split(candidateModule->clone());
     const size_t splitStart = collectedDiagnostics.size();
     // A transform failure means an invalid/stale proof, not a capacity reject.
-    if (failed(splitPm.runOnce(*split, [](mlir::PassManager &pm) {
-          pm.addPass(hivm::createL1PrefetchNormalizePass());
-        }, "L1-transform")))
+    if (failed(splitPm.runOnce(
+            *split,
+            [](mlir::PassManager &pm) {
+              pm.addPass(hivm::createL1PrefetchNormalizePass());
+            },
+            "L1-transform")))
       return failure();
-    // The acceptance fingerprint binds module attributes: add the physical
-    // retry budget only after the transform has consumed the unchanged proof.
-    (*split)->setAttr("hivm.defer_memory_fallback",
-                     IntegerAttr::get(mlir::IntegerType::get(ctx, 32), 20));
+    // The acceptance fingerprint binds module attributes: add physical retry
+    // settings only after normalization. Preserve the existing 20 initial
+    // seeds, then allow the same legal reuse recovery as an ordinary MB-off
+    // attempt.
+    (*split)->setAttr("hivm.memory_plan_initial_attempts",
+                      IntegerAttr::get(mlir::IntegerType::get(ctx, 32), 20));
     if (!runHIRAttempt(*split, splitConfig)) {
       if (!capacityOnlyFailure(splitStart))
         return failure();
@@ -786,7 +840,6 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
     acceptedProgramSplit = true;
     return true;
   };
-
 
   FailureOr<bool> initial = false;
   if (effectiveAutoMultiBuffer && supportedProgramSplitTarget)
@@ -813,8 +866,8 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
   // Complete the accepted attempt using the same A5 code-generation stages
   // and bitcode selection as ordinary compilation. Emit no sidecar on failure.
   if (getCompileFlow(config) == CompileFlow::Simd &&
-      !runModulePipeline(mod, regbase::buildBiShengHIRAVEToLLVMPipeline,
-                         config, "BiShengSIMD"))
+      !runModulePipeline(mod, regbase::buildBiShengHIRAVEToLLVMPipeline, config,
+                         "BiShengSIMD"))
     return failure();
   addBitcodeAttrsToModule(mod, config.getExecutablePath(), config);
   if (failed(handleSaveTemps(mod, config)))
@@ -834,7 +887,7 @@ runProgramSplitRegBasePipeline(ModuleOp mod, BiShengIRCompileMainConfig config) 
 
 LogicalResult
 bishengir::regbase::runRegBasePipeline(ModuleOp mod,
-                                     BiShengIRCompileMainConfig config) {
+                                       BiShengIRCompileMainConfig config) {
   if (config.getEnableProgramSplitMix())
     return runProgramSplitRegBasePipeline(mod, config);
   return runOrdinaryRegBasePipeline(mod, config);

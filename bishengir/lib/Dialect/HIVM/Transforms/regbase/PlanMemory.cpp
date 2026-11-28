@@ -32,14 +32,14 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "../L1PrefetchCapacity.h"
+#include "bishengir/Dialect/HIVM/Utils/UBPlanReleaseUtils.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/WithColor.h"
 #include <algorithm>
 #include <limits>
-#include "../L1PrefetchCapacity.h"
-#include "bishengir/Dialect/HIVM/Utils/UBPlanReleaseUtils.h"
-#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 
 #define DEBUG_TYPE "hivm-plan-memory"
 #define LDBG(X) LLVM_DEBUG(llvm::dbgs() << X)
@@ -935,8 +935,8 @@ void MemLivenessAnalysisRegBase::UpdateOpBufferInfo(Operation *op,
 }
 
 void MemLivenessAnalysisRegBase::UpdateOpGenInfo(OpInfo *opInfo,
-                                          const ValueRange &results,
-                                          bool allowTcbufRevive) {
+                                                 const ValueRange &results,
+                                                 bool allowTcbufRevive) {
   if (results.empty()) {
     return;
   }
@@ -963,7 +963,8 @@ static std::optional<Value> getPlanMemoryAllocRoot(Value memref) {
   return maybeAlloc.value().getResult();
 }
 
-void MemLivenessAnalysisRegBase::UpdateDeallocKillInfo(OpInfo *opInfo, Value memref) {
+void MemLivenessAnalysisRegBase::UpdateDeallocKillInfo(OpInfo *opInfo,
+                                                       Value memref) {
   auto maybeRoot = getPlanMemoryAllocRoot(memref);
   if (!maybeRoot.has_value())
     return;
@@ -984,8 +985,9 @@ void MemLivenessAnalysisRegBase::UpdateDeallocKillInfo(OpInfo *opInfo, Value mem
   buffer2status[root] = BufferStatus::KILLED;
 }
 
-void MemLivenessAnalysisRegBase::UpdateOperandGenInfo(OpInfo *opInfo, Value operand,
-                                               bool allowTcbufRevive) {
+void MemLivenessAnalysisRegBase::UpdateOperandGenInfo(OpInfo *opInfo,
+                                                      Value operand,
+                                                      bool allowTcbufRevive) {
   auto maybeRoot = getPlanMemoryAllocRoot(operand);
   if (!maybeRoot.has_value())
     return;
@@ -1052,7 +1054,7 @@ void MemLivenessAnalysisRegBase::UpdateOpKillInfo(OpInfo *opInfo, Value operand,
 }
 
 bool MemLivenessAnalysisRegBase::isParentOpDominate(Operation *op1,
-                                             Operation *op2) const {
+                                                    Operation *op2) const {
   assert((op1 != nullptr && op2 != nullptr) && "op must not be nullptr");
   Operation *op1Parent = op1->getParentOp();
   Operation *op2Parent = op2->getParentOp();
@@ -1554,17 +1556,21 @@ MemPlanRegBase::getSelectedBufferCapacity(Value selectedBuffer) const {
 
 std::optional<SelectedSetCapacity>
 MemPlanRegBase::getSelectedSetCapacity(ArrayRef<Value> selectedBuffers) const {
-  if (selectedBuffers.empty()) return std::nullopt;
+  if (selectedBuffers.empty())
+    return std::nullopt;
   SelectedSetCapacity result;
   SmallVector<SmallVector<const StorageEntry *, 4>> entries;
   llvm::SmallDenseSet<Value> unique;
   for (Value selected : selectedBuffers) {
-    if (!selected || !unique.insert(selected).second) return std::nullopt;
+    if (!selected || !unique.insert(selected).second)
+      return std::nullopt;
     auto capacity = getSelectedBufferCapacity(selected);
-    if (!capacity) return std::nullopt;
+    if (!capacity)
+      return std::nullopt;
     result.inputs.push_back(*capacity);
     auto found = buffer2storageEntry.find(selected);
-    if (found == buffer2storageEntry.end() || !found->second) return std::nullopt;
+    if (found == buffer2storageEntry.end() || !found->second)
+      return std::nullopt;
     auto entry = found->second;
     if (entry->otherBufferRelationEntries.size() + 1 < capacity->slots)
       return std::nullopt;
@@ -1579,9 +1585,11 @@ MemPlanRegBase::getSelectedSetCapacity(ArrayRef<Value> selectedBuffers) const {
       for (auto first : entries[i])
         for (auto second : entries[j])
           if (!first || !second || first == second ||
-              GetOverlapBufferLife(first->bufferLifeVec, second->bufferLifeVec).empty())
+              GetOverlapBufferLife(first->bufferLifeVec, second->bufferLifeVec)
+                  .empty())
             result.mandatoryConflict = false;
-  if (!result.deriveLowerBound()) return std::nullopt;
+  if (!result.deriveLowerBound())
+    return std::nullopt;
   return result;
 }
 
@@ -3175,21 +3183,31 @@ PlanMemoryPass::PlanMemoryForFuncOp(
     func::FuncOp &funcOp, VFInplaceReuseAnalysis &vfInplaceReuseAnalysis) {
 
   constexpr int singleTrytime = 3;
-  constexpr int retryOptionsNum = 3;
   auto moduleOp = funcOp->getParentOfType<ModuleOp>();
-  // The compiler first gives New-L1 an opportunity before MB-off/reuse
-  // fallbacks. Unmarked ordinary compilations retain upstream's retry policy.
-  const bool deferFallback = moduleOp->hasAttr("hivm.defer_memory_fallback");
+  // Admission may postpone MB removal, but not legal VF storage reuse. Ordinary
+  // unmarked modules retain their original three-tier retry sequence.
+  const bool preserveMultiBuffer =
+      moduleOp->hasAttr("hivm.preserve_multibuffer");
+  // Transformed attempts retain their initial allocation seed budget before
+  // entering ordinary reuse recovery. This is not permission to alias buffers:
+  // liveness, VF in-place legality and cross-core reuse constraints still
+  // apply.
+  int initialAttempts = singleTrytime * 2;
+  if (auto seeds = moduleOp->getAttrOfType<IntegerAttr>(
+          "hivm.memory_plan_initial_attempts")) {
+    if (seeds.getValue().getActiveBits() > 31 ||
+        seeds.getInt() < singleTrytime * 2 ||
+        seeds.getInt() > std::numeric_limits<int>::max() - singleTrytime) {
+      funcOp.emitError("invalid initial memory-planning attempt count");
+      return std::nullopt;
+    }
+    initialAttempts = seeds.getInt();
+  }
+  const int kPlanRetryCount = initialAttempts + singleTrytime;
   // Attempt-local diagnostics, readable by retry orchestration and failure IR
   // dumps. Clear on re-entry; a terminal failed module may retain the record,
   // but it never certifies semantic acceptance or a successful executable.
   funcOp->removeAttr("hivm.memory_failure");
-  // An integer payload preserves the source split schedule's 20 seeded
-  // attempts; a unit marker keeps the upstream initial tier of three attempts.
-  auto deferredAttempts = moduleOp->getAttrOfType<IntegerAttr>(
-      "hivm.defer_memory_fallback");
-  const int kPlanRetryCount = deferredAttempts ? deferredAttempts.getInt()
-      : deferFallback ? singleTrytime : singleTrytime * retryOptionsNum;
   SelectedCapacityRequest capacityRequest(
       funcOp, memMode == MemPlanMode::LOCAL_MEM_PLAN);
 
@@ -3203,7 +3221,8 @@ PlanMemoryPass::PlanMemoryForFuncOp(
     LDBG("Memory planning attempt " << attempt + 1 << "/" << kPlanRetryCount
                                     << "\n");
 
-    if (!deferFallback && attempt == singleTrytime && isCVModule(moduleOp) &&
+    if (!preserveMultiBuffer && attempt == singleTrytime &&
+        isCVModule(moduleOp) &&
         queryFuncCoreType(funcOp).value() == TFuncCoreType::AIV) {
       // Remove the MultiBufferAttr from all mark ops on the first attempt for
       // AIV functions
@@ -3217,13 +3236,12 @@ PlanMemoryPass::PlanMemoryForFuncOp(
         }
       });
       LDBG("Disabled MultiBuffer in AIV function by remove all multiBuffer "
-           << "attrs on attempt " << attempt + 1<< "\n");
+           << "attrs on attempt " << attempt + 1 << "\n");
     }
-    // Disable VF reachable check after the first two attempts, to allow more
-    // aggressive reuse of VF buffers in case the first two attempts fail.
-    if (!deferFallback && attempt == singleTrytime * 2) {
-      this->disableVFReachableCheck = true;
-    }
+    // Relax the performance-only reachability restriction after initial plans
+    // fail. Keep the fallback local to this function/attempt, not pass state.
+    const bool allowAggressiveReuse =
+        this->disableVFReachableCheck || attempt >= initialAttempts;
 
     // FIXME: Reusing tightly coupled buffer is dangerous because inter-core
     // sync was inserted before plan memory. Currently, changing this behavior
@@ -3237,8 +3255,7 @@ PlanMemoryPass::PlanMemoryForFuncOp(
     MemPlanRegBase memPlan(this->memMode, this->enableGlobalReuse,
                            this->enablePrintMemoryAllocatedSize,
                            this->restrictInplaceAsISA, this->simtVFDynamicSize,
-                           this->disableVFReachableCheck,
-                           this->planMemoryStrategy);
+                           allowAggressiveReuse, this->planMemoryStrategy);
     if (failed(memPlan.InitMemSpecsFromModule(funcOp))) {
       return std::nullopt;
     }
@@ -3262,18 +3279,17 @@ PlanMemoryPass::PlanMemoryForFuncOp(
     if (isLastAttempt) {
       capacityRequest.publish(memPlan, /*succeeded=*/false,
                               memPlan.getUBCapacityFailure());
-      if (deferFallback)
-        if (auto failure = memPlan.getUBCapacityFailure()) {
-          Builder b(funcOp.getContext());
-          funcOp->setAttr(
-              "hivm.memory_failure",
-              b.getDictionaryAttr(
-                  {b.getNamedAttr("space", b.getStringAttr("UB")),
-                   b.getNamedAttr("required_bits",
-                                  b.getI64IntegerAttr(failure->first)),
-                   b.getNamedAttr("capacity_bits",
-                                  b.getI64IntegerAttr(failure->second))}));
-        }
+      if (auto failure = memPlan.getUBCapacityFailure()) {
+        Builder b(funcOp.getContext());
+        funcOp->setAttr(
+            "hivm.memory_failure",
+            b.getDictionaryAttr(
+                {b.getNamedAttr("space", b.getStringAttr("UB")),
+                 b.getNamedAttr("required_bits",
+                                b.getI64IntegerAttr(failure->first)),
+                 b.getNamedAttr("capacity_bits",
+                                b.getI64IntegerAttr(failure->second))}));
+      }
     }
   }
   return std::nullopt;
