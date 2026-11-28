@@ -101,11 +101,14 @@ for segment in r.stdout.split('hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode')[1:]:
     before_ready = segment.split('hivm.intr.hivm.SET.INTRA.BLOCKI.mode')[0]
     assert before_ready.count('hivm.hir.l12ub') == 2
 
+# Opposite producer directions have independent event namespaces in GSS.
+shared_direction_id = run(outer.replace('<PIPE_V>] flag = 1', '<PIPE_V>] flag = 2'))
+assert shared_direction_id.returncode == 0, shared_direction_id.stderr
+
 bad_inputs = [
     # Duplicate readiness endpoint and conflicting endpoint IDs.
     outer.replace('<PIPE_V>] flag = 1', '<PIPE_MTE3>] flag = 1'),
     outer.replace('<PIPE_V>] flag = 1', '<PIPE_V>] flag = 0'),
-    outer.replace('<PIPE_V>] flag = 1', '<PIPE_V>] flag = 2'),
     # Bank branches must agree about the number and ownership of inputs.
     re.sub(r'^(\s*hivm.hir.l12ub[^\n]*)$', r'\1\n\1', outer, count=1, flags=re.M),
     guarded.replace('sub_blockid = true', 'sub_blockid = false', 1),

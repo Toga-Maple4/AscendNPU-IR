@@ -2,9 +2,9 @@
 #ifndef BISHENGIR_L1PREFETCH_PROGRAM_H
 #define BISHENGIR_L1PREFETCH_PROGRAM_H
 
-#include "L1PrefetchFacts.h"
 #include "L1PrefetchAddress.h"
 #include "L1PrefetchDependencies.h"
+#include "L1PrefetchFacts.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 
@@ -32,7 +32,7 @@ inline bool programAddress(Value value, func::FuncOp func,
 // formula. Linalg indexing maps must preserve that parallel dimension in every
 // result; reducing it would mix discarded values into observable outputs.
 inline bool hasUnobservableRowPadding(bufferization::ToTensorOp input,
-                                     Value liveRows, func::FuncOp func) {
+                                      Value liveRows, func::FuncOp func) {
   SmallVector<std::pair<Value, unsigned>> pending{{input.getResult(), 0}}, seen;
   bool reachesStore = false;
   while (!pending.empty()) {
@@ -49,12 +49,15 @@ inline bool hasUnobservableRowPadding(bufferization::ToTensorOp input,
         if (slice.getSource() != value ||
             slice.getMixedSizes().size() != unsigned(sourceType.getRank()) ||
             slice.getMixedSizes()[dim] != OpFoldResult(liveRows) ||
-            llvm::any_of(slice.getStaticOffsets(), [](int64_t x) { return x != 0; }) ||
-            llvm::any_of(slice.getStaticStrides(), [](int64_t x) { return x != 1; }) ||
+            llvm::any_of(slice.getStaticOffsets(),
+                         [](int64_t x) { return x != 0; }) ||
+            llvm::any_of(slice.getStaticStrides(),
+                         [](int64_t x) { return x != 1; }) ||
             slice.getResult().use_empty())
           return false;
         for (Operation *sink : slice.getResult().getUsers()) {
-          auto store = dyn_cast<bufferization::MaterializeInDestinationOp>(sink);
+          auto store =
+              dyn_cast<bufferization::MaterializeInDestinationOp>(sink);
           if (!store || store.getSource() != slice.getResult() ||
               store->getParentOp() != func)
             return false;
@@ -88,7 +91,8 @@ inline bool hasUnobservableRowPadding(bufferization::ToTensorOp input,
           auto found = llvm::find(map.getResults(), loopDim);
           if (found == map.getResults().end())
             return false;
-          pending.emplace_back(result.value(), found - map.getResults().begin());
+          pending.emplace_back(result.value(),
+                               found - map.getResults().begin());
         }
         continue;
       }
@@ -156,7 +160,7 @@ inline bool initializesPartialRectangle(Value condition,
 // remapped to input shapes. Selection is restricted by transport/lifetime
 // capabilities, not by the identity of its arithmetic operations.
 inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
-                                       EffectInventory &inventory) {
+                                        EffectInventory &inventory) {
   if (!inventory.loops.empty() || !inventory.metadataLoads.empty())
     return "program_unmodelled_memory_dependency";
   if (inventory.stores.empty())
@@ -173,8 +177,8 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   MemRefType tile;
   for (auto copy : inventory.copies) {
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-    auto alloc = dst ? dst.getSource().getDefiningOp<memref::AllocOp>()
-                     : memref::AllocOp();
+    auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
+                     .getDefiningOp<memref::AllocOp>();
     if (!alloc || alloc.getType().getRank() != 2)
       continue;
     if (!tile)
@@ -193,32 +197,49 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   if (!reason.empty())
     return reason;
   llvm::SmallPtrSet<Operation *, 16> accounted;
-  SmallVector<scf::IfOp> padding;
+  SmallVector<Operation *> padding;
   SmallVector<memref::CopyOp> preservePadding;
   AddressEquivalence equivalence;
   for (auto copy : selected) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-    auto base = src ? src.getSource().getDefiningOp<memref::ReinterpretCastOp>()
-                    : memref::ReinterpretCastOp();
-    auto alloc = dst.getSource().getDefiningOp<memref::AllocOp>();
-    if (!src || !base || copy->getParentOp() != func ||
+    auto base = accessView(copy.getSource());
+    auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
+                     .getDefiningOp<memref::AllocOp>();
+    if (!base || copy->getParentOp() != func ||
         base.getStaticSizes() != tile.getShape() ||
         base.getOffsets().size() != 1 ||
         !programAddress(base.getOffsets().front(), func, layout) ||
-        cast<MemRefType>(base.getType()).getElementType() != tile.getElementType())
+        cast<MemRefType>(base.getType()).getElementType() !=
+            tile.getElementType())
       return "program_unmodelled_access_dependency";
     auto strides = base.getMixedStrides();
     if (strides.size() != 2 || getConstantIntValue(strides[1]) != 1)
       return "program_unsupported_transfer_layout";
-    auto sizes = src.getMixedSizes();
-    if (sizes.size() != 2 || sizes != dst.getMixedSizes() ||
-        !boundedProgramExtent(sizes[0], tile.getDimSize(0)) ||
-        !boundedProgramExtent(sizes[1], tile.getDimSize(1)) ||
-        src.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
-        dst.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
-        src.getStaticStrides() != ArrayRef<int64_t>{1, 1} ||
-        dst.getStaticStrides() != ArrayRef<int64_t>{1, 1})
+    SmallVector<OpFoldResult> sizes;
+    bool fullOverwrite = !src && !dst;
+    if (fullOverwrite) {
+      // Canonicalization removes identity views and redundant initialization.
+      // The copy itself initializes every allocated element before the read.
+      if (cast<MemRefType>(copy.getSource().getType()).getShape() !=
+          tile.getShape())
+        return "program_unproved_live_rectangle";
+      for (int64_t dim : tile.getShape())
+        sizes.push_back(
+            IntegerAttr::get(IndexType::get(func.getContext()), dim));
+    } else {
+      if (!src || !dst)
+        return "program_unproved_live_rectangle";
+      sizes = src.getMixedSizes();
+    }
+    if (!fullOverwrite &&
+        (sizes.size() != 2 || sizes != dst.getMixedSizes() ||
+         !boundedProgramExtent(sizes[0], tile.getDimSize(0)) ||
+         !boundedProgramExtent(sizes[1], tile.getDimSize(1)) ||
+         src.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
+         dst.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
+         src.getStaticStrides() != ArrayRef<int64_t>{1, 1} ||
+         dst.getStaticStrides() != ArrayRef<int64_t>{1, 1}))
       return "program_unproved_live_rectangle";
     Value live = dyn_cast<Value>(sizes[0]);
     for (OpFoldResult size : sizes)
@@ -229,6 +250,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       return "unproved_pointer_overlap";
     bufferization::ToTensorOp tensor;
     scf::IfOp fillGuard;
+    Operation *initialization = nullptr;
     for (Operation *user : alloc->getUsers()) {
       if (auto t = dyn_cast<bufferization::ToTensorOp>(user)) {
         if (tensor)
@@ -236,40 +258,57 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
         tensor = t;
       } else if (auto fill = dyn_cast<linalg::FillOp>(user)) {
         auto guard = dyn_cast<scf::IfOp>(fill->getParentOp());
-        if (fillGuard || !guard || guard->getParentOp() != func ||
-            guard.getNumResults() || !guard.getElseRegion().empty() ||
-            std::distance(guard.getThenRegion().front().begin(),
-                          guard.getThenRegion().front().end()) != 2 ||
-            !programAddress(guard.getCondition(), func, layout))
+        if (initialization || fill.getInputs().size() != 1 ||
+            fill.getOutputs().size() != 1 || fill.getOutputs().front() != alloc)
           return "program_unproved_padding";
-        fillGuard = guard;
+        if (guard) {
+          if (guard->getParentOp() != func || guard.getNumResults() ||
+              !guard.getElseRegion().empty() ||
+              std::distance(guard.getThenRegion().front().begin(),
+                            guard.getThenRegion().front().end()) != 2 ||
+              !programAddress(guard.getCondition(), func, layout))
+            return "program_unproved_padding";
+          fillGuard = guard;
+          initialization = guard;
+          accounted.insert(guard);
+          accounted.insert(guard.getThenRegion().front().getTerminator());
+        } else {
+          // A static partial rectangle has an unconditional initialization.
+          // Preserve it in the same AIV buffer; no padding value is assumed.
+          if (fill->getParentOp() != func)
+            return "program_unproved_padding";
+          initialization = fill;
+        }
         accounted.insert(fill);
-        accounted.insert(guard);
-        accounted.insert(guard.getThenRegion().front().getTerminator());
-      } else if (user != dst.getOperation())
+      } else if (user != (dst ? dst.getOperation() : copy.getOperation()))
         return "program_escaping_selected_storage";
     }
-    if (!tensor || !fillGuard)
+    if (!tensor || (!initialization && !fullOverwrite))
       return "program_observable_or_unproved_padding";
+    if (tensor->getParentOp() != func || !copy->isBeforeInBlock(tensor))
+      return "program_unproved_initialization_order";
     // Removing initialization is safe only when the copy overwrites its live
     // rows before tensor computation reads them. A later fill would also change
     // live values; a tensor read before the copy observes the initialization.
-    if (!initializationPrecedesRead(fillGuard, copy, tensor))
+    if (initialization &&
+        !initializationPrecedesRead(initialization, copy, tensor))
       return "program_unproved_initialization_order";
     // Preserve initialization when reductions or other users can observe it.
     // Retain the original initialization and valid rectangle. Delivery must
     // preserve its padding; no runtime divisibility premise or assumed pad
     // value replaces that obligation.
-    if (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
-        !hasUnobservableRowPadding(tensor, live, func)) {
-      if (!initializesPartialRectangle(fillGuard.getCondition(), sizes, tile,
-                                       equivalence))
+    if (!fullOverwrite &&
+        (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
+         !hasUnobservableRowPadding(tensor, live, func))) {
+      if (fillGuard && !initializesPartialRectangle(fillGuard.getCondition(),
+                                                    sizes, tile, equivalence))
         return "program_unproved_padding";
       preservePadding.push_back(copy);
     }
-    padding.push_back(fillGuard);
-    for (Operation *op : {copy.getOperation(), alloc.getOperation(),
-                          tensor.getOperation()})
+    if (initialization)
+      padding.push_back(initialization);
+    for (Operation *op :
+         {copy.getOperation(), alloc.getOperation(), tensor.getOperation()})
       accounted.insert(op);
   }
   // Unselected readonly copies stay on the vector side. No-alias and distinct
@@ -314,19 +353,22 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   if (!hasOnlyAccountedEffects(func, accounted))
     return "program_unmodelled_memory_dependency";
   OpBuilder builder(func.getContext());
-  if (failed(publishAcceptedFacts(func, {AccessSchedule::Program, roles, {}, {}, {}})))
+  if (failed(publishAcceptedFacts(
+          func, {AccessSchedule::Program, roles, {}, {}, {}})))
     return "inconsistent_accepted_facts";
   func->setAttr("l1_prefetch_ps.program", builder.getUnitAttr());
   for (auto copy : selected) {
     copy->setAttr("l1_prefetch_ps.load", builder.getUnitAttr());
     if (llvm::is_contained(preservePadding, copy))
       copy->setAttr("l1_prefetch_ps.preserve_padding", builder.getUnitAttr());
-    auto alloc = copy.getTarget().getDefiningOp<memref::SubViewOp>().getSource();
+    auto target = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+    Value alloc = target ? Value(target.getSource()) : Value(copy.getTarget());
     auto pointer = accessView(copy.getSource()).getSource();
     unsigned id = llvm::find(roles.inputs, pointer) - roles.inputs.begin();
     builder.setInsertionPointAfter(alloc.getDefiningOp());
     auto mark = builder.create<annotation::MarkOp>(func.getLoc(), alloc);
-    mark->setAttr("program_split.selected_input", builder.getI32IntegerAttr(id));
+    mark->setAttr("program_split.selected_input",
+                  builder.getI32IntegerAttr(id));
   }
   for (auto guard : padding)
     guard->setAttr("l1_prefetch_ps.padding", builder.getUnitAttr());

@@ -1,4 +1,5 @@
-//===- L1PrefetchConsumerHandoff.cpp - Refine paired UB handoff --------------===//
+//===- L1PrefetchConsumerHandoff.cpp - Refine paired UB handoff
+//--------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,22 +7,22 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
+#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
+#include "bishengir/Dialect/HIVM/Transforms/Passes.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/Support/CommandLine.h"
-#include "bishengir/Dialect/HIVM/IR/HIVM.h"
-#include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
-#include "bishengir/Dialect/HIVM/Transforms/Passes.h"
-#include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 
 namespace mlir {
 #define GEN_PASS_DEF_L1PREFETCHCONSUMERHANDOFF
@@ -57,7 +58,8 @@ bool containsDelivery(Region &region) {
 }
 
 // A delivery may be unconditional or guarded by the consumer's payload extent.
-// Put both endpoints outside that guard so an empty consumer still participates.
+// Put both endpoints outside that guard so an empty consumer still
+// participates.
 Operation *deliveryAnchor(L12UBOp copy, Block &bank) {
   if (copy->getBlock() == &bank)
     return copy;
@@ -71,7 +73,8 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
   SmallVector<SyncBlockWaitOp> releases;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto wait = dyn_cast<SyncBlockWaitOp>(op)) {
-      if (wait->hasAttr(kL1PrefetchInitDependency)) continue;
+      if (wait->hasAttr(kL1PrefetchInitDependency))
+        continue;
       if ((wait.getTpipeAttr().getPipe() == PIPE::PIPE_MTE3 ||
            (wait.getTpipeAttr().getPipe() == PIPE::PIPE_V &&
             !isL1PrefetchSSBUFEnabled())) &&
@@ -112,10 +115,16 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
     if (!validFlag(release) || !release->isBeforeInBlock(work) ||
         llvm::is_contained(releasePipes, pipe) ||
         llvm::is_contained(flags, release.getStaticFlagId()->getInt()))
-      return loop.emitError("L1 consumer sync: invalid release event or ordering");
+      return loop.emitError(
+          "L1 consumer sync: invalid release event or ordering");
     releasePipes.push_back(pipe);
     flags.push_back(release.getStaticFlagId()->getInt());
   }
+  // Both GSS variants treat opposite SET cores as independent event spaces
+  // (checkCrossCoreIntersect). Numeric IDs may therefore repeat between
+  // AIV->AIC release and AIC->AIV readiness. Keep uniqueness within each
+  // direction; refinement preserves the solver's endpoints and event IDs.
+  flags.clear();
   SmallVector<PIPE> pipes;
   for (auto ready : handoff.ready) {
     auto pipe = ready.getPipeAttr().getPipe();
@@ -123,7 +132,8 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
         (pipe != PIPE::PIPE_V && pipe != PIPE::PIPE_MTE3) ||
         llvm::is_contained(pipes, pipe) ||
         llvm::is_contained(flags, ready.getStaticFlagId()->getInt()))
-      return loop.emitError("L1 consumer sync: invalid readiness events or ordering");
+      return loop.emitError(
+          "L1 consumer sync: invalid readiness events or ordering");
     pipes.push_back(pipe);
     flags.push_back(ready.getStaticFlagId()->getInt());
   }
@@ -135,7 +145,8 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
       bankChoices.push_back(branch);
   });
   if (bankChoices.size() != 1)
-    return work.emitError("L1 consumer sync: expected one ping/pong delivery branch");
+    return work.emitError(
+        "L1 consumer sync: expected one ping/pong delivery branch");
   auto parity = bankChoices.front();
   handoff.needsInactiveBranch = parity != work;
   if (handoff.needsInactiveBranch &&
@@ -159,13 +170,17 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
     unsigned inputs = bankCopies / 2;
     Operation *previous = nullptr;
     for (unsigned stream = 0; stream < 2; ++stream) {
-      Operation *first = deliveryAnchor(copies[stream * inputs], region->front());
-      Operation *last = deliveryAnchor(copies[(stream + 1) * inputs - 1], region->front());
+      Operation *first =
+          deliveryAnchor(copies[stream * inputs], region->front());
+      Operation *last =
+          deliveryAnchor(copies[(stream + 1) * inputs - 1], region->front());
       if (!first || !last ||
           (first != last && (isa<scf::IfOp>(first) || isa<scf::IfOp>(last))) ||
           (first != last && !first->isBeforeInBlock(last)) ||
-          (previous && (previous == first || !previous->isBeforeInBlock(first))))
-        return parity.emitError("L1 consumer sync: unsupported consumer delivery guards");
+          (previous &&
+           (previous == first || !previous->isBeforeInBlock(first))))
+        return parity.emitError(
+            "L1 consumer sync: unsupported consumer delivery guards");
       handoff.deliveries.push_back({first, last});
       previous = last;
     }
@@ -173,7 +188,8 @@ LogicalResult collectHandoff(scf::ForOp loop, Handoff &handoff) {
   unsigned workCopies = 0;
   work.walk([&](L12UBOp) { ++workCopies; });
   if (workCopies != totalCopies)
-    return work.emitError("L1 consumer sync: delivery outside the bank branches");
+    return work.emitError(
+        "L1 consumer sync: delivery outside the bank branches");
   return success();
 }
 
@@ -185,15 +201,15 @@ void refineHandoff(Handoff &handoff) {
     for (auto release : handoff.releases)
       builder.create<WaitIntraBlockImmInstrOp>(
           release.getLoc(), static_cast<uint64_t>(PIPE::PIPE_MTE1),
-          util::intraBlockFlagForSubcore(
-              release.getStaticFlagId()->getInt(), stream));
+          util::intraBlockFlagForSubcore(release.getStaticFlagId()->getInt(),
+                                         stream));
   };
   auto publishFor = [&](unsigned stream) {
     for (auto signal : handoff.ready)
       builder.create<SetIntraBlockImmInstrOp>(
           signal.getLoc(), static_cast<uint64_t>(PIPE::PIPE_MTE1),
-          util::intraBlockFlagForSubcore(
-              signal.getStaticFlagId()->getInt(), stream));
+          util::intraBlockFlagForSubcore(signal.getStaticFlagId()->getInt(),
+                                         stream));
   };
   for (auto entry : llvm::enumerate(handoff.deliveries)) {
     builder.setInsertionPoint(entry.value().first);
@@ -224,14 +240,18 @@ struct L1PrefetchConsumerHandoffPass
   void runOnOperation() override {
     auto func = getOperation();
     auto retireInitializationFacts = [&] {
-      func.walk([&](Operation *op) { op->removeAttr(kL1PrefetchInitDependency); });
+      func.walk(
+          [&](Operation *op) { op->removeAttr(kL1PrefetchInitDependency); });
       func.walk([&](annotation::MarkOp mark) {
         if (!mark.getKeysAttr() ||
-            !mark.getDynamicAttrValue(kL1PrefetchInitPair)) return;
+            !mark.getDynamicAttrValue(kL1PrefetchInitPair))
+          return;
         SmallVector<Attribute> keys;
         SmallVector<Value> values;
-        for (auto [key, value] : llvm::zip(mark.getKeysAttr(), mark.getValues())) {
-          if (cast<StringAttr>(key).getValue() == kL1PrefetchInitPair) continue;
+        for (auto [key, value] :
+             llvm::zip(mark.getKeysAttr(), mark.getValues())) {
+          if (cast<StringAttr>(key).getValue() == kL1PrefetchInitPair)
+            continue;
           keys.push_back(key);
           values.push_back(value);
         }

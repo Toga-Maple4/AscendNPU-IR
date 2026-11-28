@@ -97,7 +97,6 @@ inline bool isMappedTanh(linalg::MapOp map) {
          decl.getFunctionType().getResult(0).isF32();
 }
 
-
 // The semantic exemption belongs to this exact mapped operation, not to an
 // arbitrary call with a readnone declaration.
 inline bool isMappedTanhCall(Operation *op) {
@@ -172,8 +171,9 @@ private:
 
 // Account operation identities proved by a recognizer; a type or a metadata tag
 // alone never authorizes a memory effect. Containers are traversed recursively.
-inline bool hasOnlyAccountedEffects(
-    func::FuncOp func, const llvm::SmallPtrSetImpl<Operation *> &accounted) {
+inline bool
+hasOnlyAccountedEffects(func::FuncOp func,
+                        const llvm::SmallPtrSetImpl<Operation *> &accounted) {
   bool valid = true;
   func.walk([&](Operation *op) {
     if (op == func || accounted.contains(op) || isMappedTanhCall(op) ||
@@ -218,8 +218,8 @@ inline bool hasStagingEffects(func::FuncOp func, EffectInventory &inventory,
   return hasOnlyAccountedEffects(func, accounted);
 }
 
-inline bool initializationPrecedesRead(scf::IfOp fill, memref::CopyOp copy,
-                                      bufferization::ToTensorOp tensor) {
+inline bool initializationPrecedesRead(Operation *fill, memref::CopyOp copy,
+                                       bufferization::ToTensorOp tensor) {
   return fill && tensor && fill->getBlock() == copy->getBlock() &&
          tensor->getBlock() == copy->getBlock() &&
          fill->isBeforeInBlock(copy) && copy->isBeforeInBlock(tensor);
@@ -284,10 +284,10 @@ inline Value tileExtentBound(Value size) {
     size = minTile.getLhs();
   }
   auto sub = size.getDefiningOp<arith::SubIOp>();
-  auto end = sub ? sub.getLhs().getDefiningOp<arith::MinSIOp>()
-                 : arith::MinSIOp();
-  auto bound = end ? end.getRhs().getDefiningOp<arith::MaxSIOp>()
-                   : arith::MaxSIOp();
+  auto end =
+      sub ? sub.getLhs().getDefiningOp<arith::MinSIOp>() : arith::MinSIOp();
+  auto bound =
+      end ? end.getRhs().getDefiningOp<arith::MaxSIOp>() : arith::MaxSIOp();
   if (!bound)
     return {};
   Value value = bound.getRhs();
@@ -302,9 +302,9 @@ inline bool isPaddingIndependentElementwise(Operation *op,
                                             RankedTensorType tile) {
   bool mappedTanh = isMappedTanh(dyn_cast<linalg::MapOp>(op));
   if (op->getNumResults() != 1 || !isMemoryEffectFree(op) ||
-      (!mappedTanh && (op->getNumRegions() ||
-                      !op->hasTrait<OpTrait::Elementwise>() ||
-                      !isSpeculatable(op))))
+      (!mappedTanh &&
+       (op->getNumRegions() || !op->hasTrait<OpTrait::Elementwise>() ||
+        !isSpeculatable(op))))
     return false;
   auto sameShapeFloat = [&](Type type) {
     auto tensor = dyn_cast<RankedTensorType>(type);
@@ -322,7 +322,8 @@ inline bool isPaddingIndependentElementwise(Operation *op,
 // for arbitrary kernels.
 inline bool hasUnobservablePadding(
     bufferization::ToTensorOp input, ArrayRef<tensor::ExtractSliceOp> outputs,
-    ArrayRef<bufferization::MaterializeInDestinationOp> stores, Operation *parent) {
+    ArrayRef<bufferization::MaterializeInDestinationOp> stores,
+    Operation *parent) {
   auto tile = cast<RankedTensorType>(input.getResult().getType());
   SmallVector<Value> pending{input.getResult()};
   llvm::SmallPtrSet<Operation *, 16> seen;
@@ -335,7 +336,8 @@ inline bool hasUnobservablePadding(
         if (output.getSource() != value ||
             !llvm::all_of(output.getResult().getUsers(), [&](Operation *use) {
               return llvm::any_of(stores, [&](auto store) {
-                return use == store.getOperation() && store.getSource() == output;
+                return use == store.getOperation() &&
+                       store.getSource() == output;
               });
             }))
           return false;

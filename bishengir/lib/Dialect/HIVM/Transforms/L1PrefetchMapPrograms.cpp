@@ -35,7 +35,17 @@ using namespace mlir::hivm;
 namespace {
 constexpr llvm::StringLiteral kLogicalBlockNum = "logical_block_num";
 
-void collectDependencies(Value value, llvm::SmallPtrSetImpl<Operation *> &keep) {
+// Normalization may retain a bounded destination for a static partial copy.
+// Allocation identity remains the selected-storage identity in either spelling.
+Value selectedStorage(LoadOp load) {
+  Value storage = load.getDst();
+  if (auto view = storage.getDefiningOp<memref::SubViewOp>())
+    storage = view.getSource();
+  return storage;
+}
+
+void collectDependencies(Value value,
+                         llvm::SmallPtrSetImpl<Operation *> &keep) {
   if (isa<BlockArgument>(value))
     return;
   Operation *def = value.getDefiningOp();
@@ -52,12 +62,12 @@ void collectDependencies(Value value, llvm::SmallPtrSetImpl<Operation *> &keep) 
 SmallVector<Value> positiveGridDivisors(func::FuncOp func, Value logicalGrid) {
   SmallVector<Value> axes(3), positive;
   for (BlockArgument arg : func.getArguments()) {
-    auto axis = func.getArgAttrOfType<IntegerAttr>(
-        arg.getArgNumber(), l1prefetch::kLaunchGridAxis);
+    auto axis = func.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
+                                                   l1prefetch::kLaunchGridAxis);
     if (!axis)
       continue;
-    if (axis.getInt() < 0 || axis.getInt() >= 3 ||
-        axes[axis.getInt()] || !arg.getType().isInteger(32))
+    if (axis.getInt() < 0 || axis.getInt() >= 3 || axes[axis.getInt()] ||
+        !arg.getType().isInteger(32))
       return {};
     axes[axis.getInt()] = arg;
   }
@@ -104,8 +114,8 @@ LogicalResult guardInactivePeer(scf::ForOp loop, scf::IfOp work, Value logical,
       continue;
     dependent.insert(&op);
     bool safe = l1prefetch::isSpeculatableDependency(&op) ||
-        (isa<arith::DivSIOp, arith::RemSIOp>(op) &&
-         llvm::is_contained(positiveDivisors, op.getOperand(1)));
+                (isa<arith::DivSIOp, arith::RemSIOp>(op) &&
+                 llvm::is_contained(positiveDivisors, op.getOperand(1)));
     if (safe && !llvm::any_of(op.getOperands(), [&](Value value) {
           return guarded.contains(value.getDefiningOp());
         }))
@@ -129,15 +139,13 @@ LogicalResult guardInactivePeer(scf::ForOp loop, scf::IfOp work, Value logical,
 }
 
 // Present one continuous tile stream to the common L1 materializer. Without a
-// resident-pair extent, each trio owns one logical pair; leave that IR unchanged.
-// When a trio owns several pairs, concatenate their normalized tile
+// resident-pair extent, each trio owns one logical pair; leave that IR
+// unchanged. When a trio owns several pairs, concatenate their normalized tile
 // loops before materialization, so parity and lookahead cross pair boundaries.
-LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
-                                         Value logicalBase, Value physicalId,
-                                         Value halfGrid, Value logicalGrid, IntegerAttr pairStride,
-                                         bool wholeProgram,
-                                         ArrayRef<Value> positiveDivisors,
-                                         IRRewriter &rewriter) {
+LogicalResult normalizeResidentTileStream(
+    scope::ScopeOp scope, Value selected, Value logicalBase, Value physicalId,
+    Value halfGrid, Value logicalGrid, IntegerAttr pairStride,
+    bool wholeProgram, ArrayRef<Value> positiveDivisors, IRRewriter &rewriter) {
   if (!pairStride)
     return success();
   if (pairStride.getInt() <= 0)
@@ -145,7 +153,7 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
 
   LoadOp load;
   scope.walk([&](LoadOp candidate) {
-    if (candidate.getDst() == selected)
+    if (selectedStorage(candidate) == selected)
       load = candidate;
   });
   auto loop = load ? load->getParentOfType<scf::ForOp>() : scf::ForOp();
@@ -166,12 +174,14 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
       op->moveBefore(loop.getBody()->getTerminator());
   }
   if (!loop || loop->getBlock() != &scope.getRegion().front() ||
-      loop.getNumRegionIterArgs() || !loop.getInductionVar().getType().isInteger(32))
+      loop.getNumRegionIterArgs() ||
+      !loop.getInductionVar().getType().isInteger(32))
     return scope.emitError("program-split lost normalized resident tile loop");
   auto lower = loop.getLowerBound().getDefiningOp<arith::ConstantIntOp>();
   auto step = loop.getStep().getDefiningOp<arith::ConstantIntOp>();
   if (!lower || lower.value() != 0 || !step || step.value() != 1)
-    return scope.emitError("program-split requires zero-based unit-step tile stream");
+    return scope.emitError(
+        "program-split requires zero-based unit-step tile stream");
 
   // Only the program-dependent address/metadata slice moves into the stream.
   // Invariant allocations, loop bounds and side-effecting setup/teardown stay
@@ -180,8 +190,8 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
   SmallVector<Operation *> ordered;
   dependent.insert(logicalBase.getDefiningOp());
   auto dependencies = l1prefetch::stagingDependencies(
-      scope->getParentOfType<func::FuncOp>(), scope,
-      ValueRange{logicalBase}, loop, {&scope.getRegion().front()},
+      scope->getParentOfType<func::FuncOp>(), scope, ValueRange{logicalBase},
+      loop, {&scope.getRegion().front()},
       /*addressOnly=*/false);
   for (Operation &op : scope.getRegion().front()) {
     if (&op == loop.getOperation())
@@ -197,22 +207,27 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
     // Valid resident IDs reproduce original executions. guardInactivePeer
     // below additionally protects unsafe arithmetic from the odd-grid peer.
     if (!dependencies.checkOperation(&op))
-      return scope.emitError("L1 pipeline error: resident dependency proof was lost");
+      return scope.emitError(
+          "L1 pipeline error: resident dependency proof was lost");
     dependent.insert(&op);
     ordered.push_back(&op);
   }
   if (dependent.contains(loop.getUpperBound().getDefiningOp()))
-    return scope.emitError("program-split resident tile extent depends on program ID");
+    return scope.emitError(
+        "program-split resident tile extent depends on program ID");
   for (Operation *op : ordered)
     for (Operation *user : op->getUsers())
       if (!dependent.contains(user) && !loop->isAncestor(user))
-        return scope.emitError("program-split resident address escapes tile stream");
+        return scope.emitError(
+            "program-split resident address escapes tile stream");
 
   Location loc = loop.getLoc();
   Value tilesPerPair = loop.getUpperBound();
   rewriter.setInsertionPoint(loop);
-  Value stride = rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt(), 32);
-  Value padding = rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt() - 1, 32);
+  Value stride =
+      rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt(), 32);
+  Value padding =
+      rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt() - 1, 32);
   Value remaining = rewriter.create<arith::SubIOp>(loc, halfGrid, physicalId);
   Value rounded = rewriter.create<arith::AddIOp>(loc, remaining, padding);
   Value pairs = rewriter.create<arith::DivSIOp>(loc, rounded, stride);
@@ -230,7 +245,8 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
   Value pair = rewriter.create<arith::DivSIOp>(loc, flat, tilesPerPair);
   Value tile = rewriter.create<arith::RemSIOp>(loc, flat, tilesPerPair);
   Value offset = rewriter.create<arith::MulIOp>(loc, pair, stride);
-  Value wideOffset = rewriter.create<arith::ExtSIOp>(loc, logicalBase.getType(), offset);
+  Value wideOffset =
+      rewriter.create<arith::ExtSIOp>(loc, logicalBase.getType(), offset);
   Value logical = rewriter.create<arith::AddIOp>(loc, logicalBase, wideOffset);
   for (Operation *op : ordered)
     op->moveBefore(first);
@@ -245,12 +261,16 @@ LogicalResult normalizeResidentTileStream(scope::ScopeOp scope, Value selected,
   // get_program_id lowering uses a remainder by the logical grid. An odd
   // grid has one inactive peer; guard its raw ID before that remainder can
   // turn it into a duplicate execution of logical program zero.
-  if (!logicalGrid) return success();
+  if (!logicalGrid)
+    return success();
   auto work = load->getParentOfType<scf::IfOp>();
-  if (!work) return scope.emitError("program-split missing active work guard");
+  if (!work)
+    return scope.emitError("program-split missing active work guard");
   rewriter.setInsertionPoint(work);
-  Value wideGrid = rewriter.create<arith::ExtSIOp>(loc, logical.getType(), logicalGrid);
-  Value inGrid = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, logical, wideGrid);
+  Value wideGrid =
+      rewriter.create<arith::ExtSIOp>(loc, logical.getType(), logicalGrid);
+  Value inGrid = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                                logical, wideGrid);
   // Whole-program normalization creates only XYZ grid checks here. A valid
   // raw ID implies all three after de-linearization: launch validation proves
   // positive dimensions and bounds the grid product/resident lookahead. Replace
@@ -286,16 +306,19 @@ struct L1PrefetchMapProgramsPass
                      : (!launch.getAs<IntegerAttr>("rows_arg") &&
                         !launch.getAs<IntegerAttr>("static_rows") &&
                         !launch.getAs<IntegerAttr>("jagged_copy") &&
-                        !launch.contains("flat_tile") && !launch.contains("program_tile") &&
+                        !launch.contains("flat_tile") &&
+                        !launch.contains("program_tile") &&
                         !launch.contains("persistent_runtime"))) {
-      func.emitError("L1 pipeline error: inconsistent transformed launch metadata");
+      func.emitError(
+          "L1 pipeline error: inconsistent transformed launch metadata");
       return signalPassFailure();
     }
     if (launch.contains("persistent_runtime")) {
       auto mode = launch.getAs<IntegerAttr>("persistent_runtime");
       bool valid = mode && mode.getInt() == 1 && !fixedLogical &&
                    !launch.contains("pair_stride");
-      for (StringRef name : {"logical_programs", "persistent_steps", "row_tasks"}) {
+      for (StringRef name :
+           {"logical_programs", "persistent_steps", "row_tasks"}) {
         auto arg = launch.getAs<IntegerAttr>((name + "_arg").str());
         auto literal = launch.getAs<IntegerAttr>(("static_" + name).str());
         auto grid = launch.getAs<IntegerAttr>((name + "_grid").str());
@@ -305,7 +328,8 @@ struct L1PrefetchMapProgramsPass
         valid &= !grid || (grid.getInt() >= 0 && grid.getInt() < 3);
       }
       if (!valid) {
-        func.emitError("L1 pipeline error: malformed runtime Persistent counts");
+        func.emitError(
+            "L1 pipeline error: malformed runtime Persistent counts");
         return signalPassFailure();
       }
     }
@@ -330,7 +354,7 @@ struct L1PrefetchMapProgramsPass
       unsigned selectedLoads = 0;
       if (selectedInput[id])
         func.walk([&](LoadOp load) {
-          selectedLoads += load.getDst() == selectedInput[id];
+          selectedLoads += selectedStorage(load) == selectedInput[id];
         });
       if (invalidSelection || selectedMarks != inputs || selectedLoads != 1 ||
           !selectedInput[id].getDefiningOp<memref::AllocOp>()) {
@@ -394,7 +418,8 @@ struct L1PrefetchMapProgramsPass
     rewriter.setInsertionPoint(entry.getTerminator());
     Value halfGrid;
     if (fixedLogical) {
-      halfGrid = rewriter.create<arith::ConstantIntOp>(loc, fixedLogical.getInt() / 2, 32);
+      halfGrid = rewriter.create<arith::ConstantIntOp>(
+          loc, fixedLogical.getInt() / 2, 32);
     } else {
       Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
       Value logicalCount = logicalMark.getSrc();
@@ -404,7 +429,8 @@ struct L1PrefetchMapProgramsPass
       }
       halfGrid = rewriter.create<arith::DivSIOp>(loc, logicalCount, two);
     }
-    halfGrid.getDefiningOp()->setAttr("program_split.physical_count", rewriter.getUnitAttr());
+    halfGrid.getDefiningOp()->setAttr("program_split.physical_count",
+                                      rewriter.getUnitAttr());
 
     // The accepted launch supplies an optional resident-pair extent. The
     // common normalizer below folds it into the tile loop, never around it.
@@ -414,12 +440,11 @@ struct L1PrefetchMapProgramsPass
       return signalPassFailure();
     }
     physicalId.getDefiningOp()->setAttr("program_split.physical_id",
-                                      rewriter.getUnitAttr());
+                                        rewriter.getUnitAttr());
 
     // Keep the complete logical program in one VECTOR scope. SplitMixKernel
     // removes this scope from the empty AIC companion and retains it in AIV.
-    auto vectorScope =
-        rewriter.create<scope::ScopeOp>(loc, TypeRange{});
+    auto vectorScope = rewriter.create<scope::ScopeOp>(loc, TypeRange{});
     vectorScope.setNoInline(true);
     vectorScope->setAttr(
         TCoreTypeAttr::name,
@@ -430,12 +455,12 @@ struct L1PrefetchMapProgramsPass
 
     rewriter.setInsertionPointToStart(scopeBody);
     Value subBlock = rewriter.create<GetSubBlockIdxOp>(loc).getResult();
-    Value subBlockId = rewriter.create<arith::TruncIOp>(
-        loc, rewriter.getI32Type(), subBlock);
-    Value logicalOffset = rewriter.create<arith::MulIOp>(
-        loc, subBlockId, halfGrid);
-    Value logicalId32 = rewriter.create<arith::AddIOp>(
-        loc, physicalId, logicalOffset);
+    Value subBlockId =
+        rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), subBlock);
+    Value logicalOffset =
+        rewriter.create<arith::MulIOp>(loc, subBlockId, halfGrid);
+    Value logicalId32 =
+        rewriter.create<arith::AddIOp>(loc, physicalId, logicalOffset);
     Value logicalId = rewriter.create<arith::ExtSIOp>(
         loc, rewriter.getI64Type(), logicalId32);
     logicalId.getDefiningOp()->setAttr("program_split.logical_id",
@@ -447,10 +472,13 @@ struct L1PrefetchMapProgramsPass
       op->moveBefore(scopeBody, scopeBody->end());
     rewriter.setInsertionPointToEnd(scopeBody);
     rewriter.create<scope::ReturnOp>(loc);
-    if (failed(normalizeResidentTileStream(vectorScope, selectedInput[0],
-                                          logicalId, physicalId, halfGrid,
-                                          (launch.contains("flat_tile") || launch.contains("program_tile")) ? logicalMark.getSrc() : Value{},
-                                          pairStride, launch.contains("program_tile"), positiveDivisors, rewriter)))
+    if (failed(normalizeResidentTileStream(
+            vectorScope, selectedInput[0], logicalId, physicalId, halfGrid,
+            (launch.contains("flat_tile") || launch.contains("program_tile"))
+                ? logicalMark.getSrc()
+                : Value{},
+            pairStride, launch.contains("program_tile"), positiveDivisors,
+            rewriter)))
       return signalPassFailure();
   }
 };

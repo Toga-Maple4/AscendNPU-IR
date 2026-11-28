@@ -1,6 +1,6 @@
 //===- L1PrefetchNormalize.cpp - Consume accepted structured IR --------===//
-#include "L1PrefetchFacts.h"
 #include "L1PrefetchDependencies.h"
+#include "L1PrefetchFacts.h"
 #include "L1PrefetchReservation.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/IR/HACC.h"
@@ -28,8 +28,8 @@ LogicalResult mlir::hivm::verifyL1PrefetchPSRealizationRoles(
     Operation *anchor, DictionaryAttr contract, func::FuncOp originalABI) {
   auto inputs = contract ? contract.getAs<DenseI32ArrayAttr>("input_args")
                          : DenseI32ArrayAttr();
-  auto output = contract ? contract.getAs<IntegerAttr>("output_arg")
-                         : IntegerAttr();
+  auto output =
+      contract ? contract.getAs<IntegerAttr>("output_arg") : IntegerAttr();
   if (!inputs || inputs.empty() || !output)
     return anchor->emitError(
         "L1 pipeline error: missing explicit input/output roles");
@@ -60,8 +60,8 @@ LogicalResult mlir::hivm::verifyL1PrefetchPSRealizationRoles(
     if (uint64_t(index) >= originalABI.getNumArguments() ||
         !layout->isPublic(originalABI.getArgument(index)) ||
         !isa<MemRefType>(originalABI.getArgument(index).getType()))
-      return anchor->emitError(
-          "L1 pipeline error: pointer role does not name an original public pointer");
+      return anchor->emitError("L1 pipeline error: pointer role does not name "
+                               "an original public pointer");
   }
   return success();
 }
@@ -77,6 +77,10 @@ struct PaddingReconstruction {
   linalg::FillOp fill;
   scf::IfOp guard;
   bool sameBuffer = false;
+
+  Operation *initialization() const {
+    return guard ? guard.operator->() : fill.operator->();
+  }
 };
 struct Selection {
   scf::ForOp outer, inner;
@@ -148,7 +152,8 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     }
     if (auto store = dyn_cast<bufferization::MaterializeInDestinationOp>(op)) {
       ++stores;
-      // Representative output role only; every proved completion store is retained.
+      // Representative output role only; every proved completion store is
+      // retained.
       selection.store = store;
     }
     if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -169,8 +174,9 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     return handoffFailure(reason, "multiple inner markers");
   if (active != ((inner || loopless) ? 0u : 1u))
     return handoffFailure(reason, "unexpected active marker count");
-  if (!stores || (stores != 1 && selection.schedule != AccessSchedule::Program &&
-                  selection.schedule != AccessSchedule::Flat))
+  if (!stores ||
+      (stores != 1 && selection.schedule != AccessSchedule::Program &&
+       selection.schedule != AccessSchedule::Flat))
     return handoffFailure(reason, "expected one completion store");
   for (auto copy : selection.loads) {
     Value target = copy.getTarget();
@@ -178,20 +184,20 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
       target = slice.getSource();
     auto type = dyn_cast<MemRefType>(target.getType());
     if (!type || (selection.tile && selection.tile != type))
-      return handoffFailure(
-          reason, "selected buffers must share a memref tile type");
+      return handoffFailure(reason,
+                            "selected buffers must share a memref tile type");
     selection.tile = type;
   }
   return success();
 }
 
 LogicalResult checkLoopNesting(func::FuncOp func, Selection &selection,
-                              std::string &reason) {
+                               std::string &reason) {
   bool jagged = selection.schedule == AccessSchedule::Jagged;
   if (selection.outer) {
     if (selection.outer->getParentOp() != func)
-      return handoffFailure(
-          reason, "outer loop must be directly inside the function");
+      return handoffFailure(reason,
+                            "outer loop must be directly inside the function");
     bool validResults = jagged ? selection.outer.getNumRegionIterArgs() == 1
                                : selection.outer.getNumResults() == 0;
     if (!validResults)
@@ -235,8 +241,8 @@ LogicalResult checkPayload(func::FuncOp func, Selection &selection,
     auto work = dyn_cast<scf::IfOp>(selection.store->getParentOp());
     if (!isThenOnlyGuard(work, selection.outer) ||
         work.getCondition() != selection.active.getResult())
-      return handoffFailure(
-          reason, "persistent work guard must use the active marker");
+      return handoffFailure(reason,
+                            "persistent work guard must use the active marker");
     payload = work;
     if (facts.persistentSteps != selection.outer.getUpperBound() ||
         facts.rowTasks != selection.active.getRhs())
@@ -245,9 +251,10 @@ LogicalResult checkPayload(func::FuncOp func, Selection &selection,
     selection.logicalPrograms = facts.logicalPrograms;
     selection.persistentSteps = facts.persistentSteps;
     selection.rowTasks = facts.rowTasks;
-    selection.runtimePersistent = !hivm::l1prefetch::integer(facts.logicalPrograms) ||
-                                  !hivm::l1prefetch::integer(facts.persistentSteps) ||
-                                  !hivm::l1prefetch::integer(facts.rowTasks);
+    selection.runtimePersistent =
+        !hivm::l1prefetch::integer(facts.logicalPrograms) ||
+        !hivm::l1prefetch::integer(facts.persistentSteps) ||
+        !hivm::l1prefetch::integer(facts.rowTasks);
   }
   auto outputView = hivm::l1prefetch::accessView(selection.store.getDest());
   if (!outputView || selection.store->getParentOp() != payload ||
@@ -261,40 +268,47 @@ LogicalResult checkPayload(func::FuncOp func, Selection &selection,
         !llvm::is_contained(selection.roles.inputs, view.getSource()) ||
         llvm::is_contained(pointers, view.getSource()))
       return handoffFailure(
-          reason, "selected copies must use distinct input roles in the payload");
+          reason,
+          "selected copies must use distinct input roles in the payload");
     pointers.push_back(view.getSource());
     Value target = copy.getTarget();
     if (auto sub = target.getDefiningOp<memref::SubViewOp>())
       target = sub.getSource();
     auto alloc = target.getDefiningOp<memref::AllocOp>();
     if (!alloc || alloc->getParentOp() != payload)
-      return handoffFailure(
-          reason, "selected allocation must be local to the payload");
+      return handoffFailure(reason,
+                            "selected allocation must be local to the payload");
     for (auto *user : alloc->getUsers())
       if (auto tensor = dyn_cast<bufferization::ToTensorOp>(user))
         if (tensor->getParentOp() != payload)
           return handoffFailure(
               reason, "selected tensor view must be local to the payload");
   }
-  if (auto slice = selection.store.getSource().getDefiningOp<tensor::ExtractSliceOp>();
+  if (auto slice =
+          selection.store.getSource().getDefiningOp<tensor::ExtractSliceOp>();
       slice && slice->getParentOp() != payload)
     return handoffFailure(reason, "output slice must be local to the payload");
   if (selection.schedule == AccessSchedule::Jagged)
     for (auto load : selection.metadata)
       if (load->getParentOp() != func)
         return handoffFailure(
-            reason, "jagged metadata load must be directly inside the function");
+            reason,
+            "jagged metadata load must be directly inside the function");
   if (pointers.size() != selection.roles.inputs.size())
-    return handoffFailure(
-        reason, "selected copies do not cover every input role");
+    return handoffFailure(reason,
+                          "selected copies do not cover every input role");
   auto padding = func.walk([&](Operation *op) -> WalkResult {
-    if (op->hasAttr("l1_prefetch_ps.padding") && !isFillOnlyPaddingGuard(op, payload))
+    bool directFill = selection.schedule == AccessSchedule::Program &&
+                      isa<linalg::FillOp>(op) && op->getParentOp() == payload;
+    if (op->hasAttr("l1_prefetch_ps.padding") &&
+        !isFillOnlyPaddingGuard(op, payload) && !directFill)
       return WalkResult::interrupt();
     return WalkResult::advance();
   });
   if (padding.wasInterrupted())
     return handoffFailure(
-        reason, "padding guard must contain only a fill and yield in the payload");
+        reason,
+        "padding guard must contain only a fill and yield in the payload");
   return success();
 }
 
@@ -333,12 +347,16 @@ LogicalResult checkPaddingReconstruction(func::FuncOp func,
     if (!padding.fill || !padding.tensor)
       return handoffFailure(reason, "program_padding_missing_fill_or_tensor");
     padding.guard = dyn_cast<scf::IfOp>(padding.fill->getParentOp());
-    if (!padding.guard || !padding.guard->hasAttr("l1_prefetch_ps.padding") ||
-        !isFillOnlyPaddingGuard(padding.guard, func) ||
+    Operation *initialization = padding.initialization();
+    bool validSite = padding.guard
+                         ? isFillOnlyPaddingGuard(padding.guard, func)
+                         : selection.schedule == AccessSchedule::Program &&
+                               padding.fill->getParentOp() == func;
+    if (!validSite || !initialization->hasAttr("l1_prefetch_ps.padding") ||
         padding.fill.getInputs().size() != 1 ||
         padding.fill.getOutputs().size() != 1 ||
         padding.fill.getOutputs().front() != dst.getSource() ||
-        !hivm::l1prefetch::initializationPrecedesRead(padding.guard, copy,
+        !hivm::l1prefetch::initializationPrecedesRead(initialization, copy,
                                                       padding.tensor))
       return handoffFailure(reason, "program_padding_invalid_initialization");
     auto available = [&](Value value) {
@@ -359,7 +377,7 @@ LogicalResult checkPaddingReconstruction(func::FuncOp func,
       });
     };
     if (!available(padding.fill.getInputs().front()) ||
-        !available(padding.guard.getCondition()))
+        (padding.guard && !available(padding.guard.getCondition())))
       return handoffFailure(reason, "program_padding_unavailable_dependency");
     for (OpFoldResult size : dst.getMixedSizes())
       if (auto value = dyn_cast<Value>(size); value && !available(value))
@@ -369,8 +387,8 @@ LogicalResult checkPaddingReconstruction(func::FuncOp func,
     // reconstruction in that case; constants and entry arguments are already
     // available for initializing the original buffer before delivery.
     Value pad = padding.fill.getInputs().front();
-    padding.sameBuffer = isa<BlockArgument>(pad) ||
-                         pad.getDefiningOp<arith::ConstantOp>();
+    padding.sameBuffer =
+        isa<BlockArgument>(pad) || pad.getDefiningOp<arith::ConstantOp>();
     selection.preservedPadding.push_back(padding);
   }
   return success();
@@ -386,10 +404,11 @@ FailureOr<Selection> readSelection(func::FuncOp func,
   if (failed(facts))
     return failure();
   if (facts->schedule != selection.schedule)
-    return handoffFailure(
-        reason, "accepted schedule disagrees with selection markers");
+    return handoffFailure(reason,
+                          "accepted schedule disagrees with selection markers");
   selection.roles = facts->roles;
-  // Physical handoff checks consume the proof; they do not recognize eligibility.
+  // Physical handoff checks consume the proof; they do not recognize
+  // eligibility.
   if (failed(checkLoopNesting(func, selection, reason)) ||
       failed(checkPayload(func, selection, *facts, reason)) ||
       failed(checkPaddingReconstruction(func, selection, reason)))
@@ -492,23 +511,26 @@ FailureOr<IntegerAttr> residentPairStride(func::FuncOp func) {
   if (!target)
     return failure();
   auto spec = hacc::utils::getNPUTargetSpecAttr(func.getContext(), *target,
-                                              func.getLoc());
+                                                func.getLoc());
   auto cores = spec.getSpecForIdentifierEnum(hacc::DeviceSpec::CUBE_CORE_COUNT);
   if (!cores || !isa<IntegerAttr>(cores.getValue()))
     return failure();
   return cast<IntegerAttr>(cores.getValue());
 }
 
-LogicalResult emitPersistentFields(func::FuncOp func, const Selection &selection,
-                                    Builder &builder, NamedAttrList &attrs) {
+LogicalResult emitPersistentFields(func::FuncOp func,
+                                   const Selection &selection, Builder &builder,
+                                   NamedAttrList &attrs) {
   auto setI32 = [&](StringRef key, int64_t value) {
     attrs.set(key, builder.getI32IntegerAttr(value));
   };
   if (!selection.runtimePersistent) {
-    auto logicalPrograms = *hivm::l1prefetch::integer(selection.logicalPrograms);
+    auto logicalPrograms =
+        *hivm::l1prefetch::integer(selection.logicalPrograms);
     setI32("logical_programs", logicalPrograms);
     setI32("physical_programs", logicalPrograms / 2);
-    setI32("persistent_steps", *hivm::l1prefetch::integer(selection.persistentSteps));
+    setI32("persistent_steps",
+           *hivm::l1prefetch::integer(selection.persistentSteps));
     setI32("row_tasks", *hivm::l1prefetch::integer(selection.rowTasks));
     return success();
   }
@@ -537,7 +559,7 @@ LogicalResult emitPersistentFields(func::FuncOp func, const Selection &selection
 }
 
 FailureOr<DictionaryAttr> getRealizationContract(func::FuncOp func,
-                                                const Selection &selection) {
+                                                 const Selection &selection) {
   Builder builder(func.getContext());
   NamedAttrList attrs;
   auto setI32 = [&](StringRef key, int64_t value) {
@@ -614,8 +636,7 @@ FailureOr<DictionaryAttr> getRealizationContract(func::FuncOp func,
 }
 } // namespace
 
-FailureOr<DictionaryAttr>
-mlir::hivm::getL1PrefetchPSLaunchContract(
+FailureOr<DictionaryAttr> mlir::hivm::getL1PrefetchPSLaunchContract(
     func::FuncOp func, hacc::HACCTargetDeviceSpecInterface targetSpec,
     std::string &rejectReason) {
   rejectReason.clear();
@@ -669,9 +690,11 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
         if (selection.runtimePersistent && layout)
           for (unsigned axis = 0; axis < 3; ++axis)
             if (v == layout->gridDim(axis))
-              return b.getDictionaryAttr({
-                  b.getNamedAttr("grid", b.getStringAttr(StringRef("xyz").substr(axis, 1))),
-                  b.getNamedAttr("type", b.getStringAttr("i32"))});
+              return b.getDictionaryAttr(
+                  {b.getNamedAttr(
+                       "grid",
+                       b.getStringAttr(StringRef("xyz").substr(axis, 1))),
+                   b.getNamedAttr("type", b.getStringAttr("i32"))});
         key = "arg";
         source = b.getI32IntegerAttr(arg.getArgNumber());
       } else if (auto constant = l1prefetch::integer(v)) {
@@ -684,8 +707,9 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
     }
     if (!source)
       return {};
-    return b.getDictionaryAttr({b.getNamedAttr(key, source),
-                                b.getNamedAttr("type", b.getStringAttr("i32"))});
+    return b.getDictionaryAttr(
+        {b.getNamedAttr(key, source),
+         b.getNamedAttr("type", b.getStringAttr("i32"))});
   };
   NamedAttrList roles, launch, guard, tile;
   SmallVector<Attribute> inputs;
@@ -712,15 +736,16 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
   const bool jagged = func->hasAttr("l1_prefetch_ps.jagged");
   const bool persistent = !flat && !program && !jagged && !selection.inner;
   const bool fixed = persistent && !selection.runtimePersistent;
-  StringRef distribution = fixed ? "fixed"
-                                 : flat || program || jagged ? "resident_pairs" : "half_grid";
+  StringRef distribution = fixed                       ? "fixed"
+                           : flat || program || jagged ? "resident_pairs"
+                                                       : "half_grid";
   launch.set("distribution", b.getStringAttr(distribution));
   launch.set("allow_odd_grid", b.getBoolAttr(flat || program));
   if (program)
     launch.set("logical_grid", b.getStringAttr("xyz"));
   if (fixed) {
-    launch.set("logical_programs", b.getI32IntegerAttr(
-        *l1prefetch::integer(selection.logicalPrograms)));
+    launch.set("logical_programs", b.getI32IntegerAttr(*l1prefetch::integer(
+                                       selection.logicalPrograms)));
   } else if (flat || program || jagged) {
     auto stride = residentPairStride(func);
     if (failed(stride))
@@ -758,16 +783,23 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
         !addScalar("stride", selection.roles.stride))
       return failure();
   }
-  tile.set("rows", b.getI64IntegerAttr(flat ? 1 : selection.tile.getDimSize(0)));
-  tile.set("cols", b.getI64IntegerAttr(selection.tile.getDimSize(flat ? 0 : 1)));
-  tile.set("element_bits", b.getI32IntegerAttr(selection.tile.getElementTypeBitWidth()));
-  StringRef kind = selection.runtimePersistent ? "persistent_tiles" : fixed ? "fixed_programs"
-                         : program ? "program_tiles" : flat ? "flat_tiles"
-                                : jagged ? "metadata_bounded_tiles" : "tiles_2d";
+  tile.set("rows",
+           b.getI64IntegerAttr(flat ? 1 : selection.tile.getDimSize(0)));
+  tile.set("cols",
+           b.getI64IntegerAttr(selection.tile.getDimSize(flat ? 0 : 1)));
+  tile.set("element_bits",
+           b.getI32IntegerAttr(selection.tile.getElementTypeBitWidth()));
+  StringRef kind = selection.runtimePersistent ? "persistent_tiles"
+                   : fixed                     ? "fixed_programs"
+                   : program                   ? "program_tiles"
+                   : flat                      ? "flat_tiles"
+                   : jagged                    ? "metadata_bounded_tiles"
+                                               : "tiles_2d";
   guard.set("kind", b.getStringAttr(kind));
   bool partial = flat || program || jagged ||
-                 (!persistent && l1prefetch::nestedTileMode(selection.roles, selection.tile) ==
-                                l1prefetch::NestedTileMode::Partial);
+                 (!persistent &&
+                  l1prefetch::nestedTileMode(selection.roles, selection.tile) ==
+                      l1prefetch::NestedTileMode::Partial);
   guard.set("tile_mode", b.getStringAttr(partial ? "partial" : "full"));
   guard.set("tile", tile.getDictionary(func.getContext()));
   guard.set("roles", roles.getDictionary(func.getContext()));
@@ -797,8 +829,9 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
   Value active;
   if (contract.contains("program_tile")) {
     for (unsigned axis = 0; axis < 3; ++axis) {
-      Value inGrid = b.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::slt, layout.programId(axis), layout.gridDim(axis));
+      Value inGrid =
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                  layout.programId(axis), layout.gridDim(axis));
       active = active ? b.create<arith::AndIOp>(loc, active, inGrid) : inGrid;
     }
   } else {
@@ -807,9 +840,12 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
         loc, contract.getAs<IntegerAttr>("tile_elements").getInt(), 64);
     Value widePid = b.create<arith::ExtSIOp>(loc, b.getI64Type(), pid);
     Value offset = b.create<arith::MulIOp>(loc, widePid, width);
-    Value inGrid = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, pid, grid);
-    Value wideSize = b.create<arith::ExtSIOp>(loc, b.getI64Type(), selection.roles.size);
-    Value inRange = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, offset, wideSize);
+    Value inGrid =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, pid, grid);
+    Value wideSize =
+        b.create<arith::ExtSIOp>(loc, b.getI64Type(), selection.roles.size);
+    Value inRange = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                            offset, wideSize);
     active = b.create<arith::AndIOp>(loc, inGrid, inRange);
   }
   auto work = b.create<scf::IfOp>(loc, active, false);
@@ -818,7 +854,7 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
   for (Operation *op : original) {
     if (op->hasAttr("l1_prefetch_ps.padding")) {
       if (llvm::any_of(selection.preservedPadding, [&](const auto &padding) {
-            return padding.sameBuffer && padding.guard == op;
+            return padding.sameBuffer && padding.initialization() == op;
           }))
         b.clone(*op, mapping);
       continue;
@@ -826,9 +862,18 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
     if (op->hasAttr("l1_prefetch_ps.load")) {
       auto copy = cast<memref::CopyOp>(op);
       auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+      Value destination =
+          dst ? Value(dst.getSource()) : Value(copy.getTarget());
+      // Keep the original bounded target for a static partial rectangle.
+      // PadNull does not initialize the rest of the allocation; the original
+      // fill remains responsible for those values.
+      auto sourceType = cast<MemRefType>(copy.getSource().getType());
+      if (sourceType.hasStaticShape() &&
+          sourceType.getShape() != selection.tile.getShape())
+        destination = b.clone(*dst, mapping)->getResult(0);
       auto load = b.create<hivm::LoadOp>(
           loc, TypeRange{}, mapping.lookupOrDefault(copy.getSource()),
-          dst.getSource(),
+          destination,
           hivm::PadModeAttr::get(func.getContext(), hivm::PadMode::PadNull),
           Value{});
       if (llvm::any_of(selection.preservedPadding, [&](const auto &padding) {
@@ -847,11 +892,15 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
         Value pad =
             mapping.lookupOrDefault(paddingPlan.fill.getInputs().front());
         Value condition =
-            mapping.lookupOrDefault(paddingPlan.guard.getCondition());
+            paddingPlan.guard
+                ? mapping.lookupOrDefault(paddingPlan.guard.getCondition())
+                : Value{};
         auto type = cast<RankedTensorType>(cloned.getType());
-        auto padding =
-            b.create<scf::IfOp>(loc, TypeRange{type}, condition, true);
-        b.setInsertionPointToStart(&padding.getThenRegion().front());
+        scf::IfOp padding;
+        if (condition) {
+          padding = b.create<scf::IfOp>(loc, TypeRange{type}, condition, true);
+          b.setInsertionPointToStart(&padding.getThenRegion().front());
+        }
         Value empty = b.create<tensor::EmptyOp>(loc, type.getShape(),
                                                 type.getElementType());
         Value initialized =
@@ -869,16 +918,20 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
                                                       offsets, sizes, strides);
         Value padded = b.create<tensor::InsertSliceOp>(loc, live, initialized,
                                                        offsets, sizes, strides);
-        b.create<scf::YieldOp>(loc, padded);
-        b.setInsertionPointToStart(&padding.getElseRegion().front());
-        b.create<scf::YieldOp>(loc, cloned.getResult());
-        b.setInsertionPointAfter(padding);
-        mapping.map(tensor.getResult(), padding.getResult(0));
+        if (padding) {
+          b.create<scf::YieldOp>(loc, padded);
+          b.setInsertionPointToStart(&padding.getElseRegion().front());
+          b.create<scf::YieldOp>(loc, cloned.getResult());
+          b.setInsertionPointAfter(padding);
+          padded = padding.getResult(0);
+        }
+        mapping.map(tensor.getResult(), padded);
       }
     } else {
-      bool selectedView = llvm::any_of(selection.loads, [&](memref::CopyOp copy) {
-        return copy.getTarget().getDefiningOp() == op;
-      });
+      bool selectedView =
+          llvm::any_of(selection.loads, [&](memref::CopyOp copy) {
+            return copy.getTarget().getDefiningOp() == op;
+          });
       if (!selectedView)
         b.clone(*op, mapping);
     }
@@ -912,17 +965,20 @@ void normalizeJagged(func::FuncOp func, Selection selection) {
       b.create<arith::ConstantIntOp>(loc, type.getDimSize(0) - 1, 32);
   Value colPad =
       b.create<arith::ConstantIntOp>(loc, type.getDimSize(1) - 1, 32);
-  Value denseRows =
-      b.create<arith::DivSIOp>(loc, selection.roles.matrixStride, selection.roles.cols);
+  Value denseRows = b.create<arith::DivSIOp>(loc, selection.roles.matrixStride,
+                                             selection.roles.cols);
   Value columns = b.create<arith::DivSIOp>(
-      loc, b.create<arith::AddIOp>(loc, selection.inner.getUpperBound(), colPad), bn);
+      loc,
+      b.create<arith::AddIOp>(loc, selection.inner.getUpperBound(), colPad),
+      bn);
   Value rowTiles = b.create<arith::DivSIOp>(
       loc, b.create<arith::AddIOp>(loc, denseRows, rowPad), bm);
   Value steps = b.create<arith::MulIOp>(loc, rowTiles, columns);
   auto loop = b.create<scf::ForOp>(loc, zero, steps, one);
   // The corresponding schema-2 launcher proves positive row/column task
-  // counts and their non-overflowing product (tiles_2d / metadata_bounded_tiles).
-  // Record only loop entry; do not infer ranges for arbitrary SSA factors.
+  // counts and their non-overflowing product (tiles_2d /
+  // metadata_bounded_tiles). Record only loop entry; do not infer ranges for
+  // arbitrary SSA factors.
   loop->setAttr(hivm::l1prefetch::kNonemptyTileStream, b.getUnitAttr());
   b.setInsertionPointToStart(loop.getBody());
   Value row = b.create<arith::MulIOp>(
@@ -938,17 +994,19 @@ void normalizeJagged(func::FuncOp func, Selection selection) {
   Value rowIndex = b.create<arith::IndexCastOp>(loc, b.getIndexType(), row);
   Value colIndex = b.create<arith::IndexCastOp>(loc, b.getIndexType(), col);
   mapping.map(selection.outer.getRegionIterArgs()[0], rowIndex);
-  mapping.map(selection.outer.getInductionVar(),
-              b.create<arith::AddIOp>(loc, selection.outer.getLowerBound(), row64));
+  mapping.map(
+      selection.outer.getInductionVar(),
+      b.create<arith::AddIOp>(loc, selection.outer.getLowerBound(), row64));
   mapping.map(selection.inner.getInductionVar(), col);
   mapping.map(selection.inner.getRegionIterArgs()[0], colIndex);
   for (Operation &op : selection.outer.getBody()->without_terminator())
     if (&op != selection.inner.getOperation())
       b.clone(op, mapping);
-  mapping.map(
-      selection.inner.getRegionIterArgs()[1],
-      b.create<arith::AddIOp>(
-          loc, mapping.lookupOrDefault(selection.inner.getInitArgs()[1]), colIndex));
+  mapping.map(selection.inner.getRegionIterArgs()[1],
+              b.create<arith::AddIOp>(
+                  loc,
+                  mapping.lookupOrDefault(selection.inner.getInitArgs()[1]),
+                  colIndex));
   auto load = selection.loads.front();
   auto dst = load.getTarget().getDefiningOp<memref::SubViewOp>();
   for (Operation &op : selection.inner.getBody()->without_terminator()) {
@@ -976,8 +1034,9 @@ void normalizeNested(func::FuncOp func, Selection selection) {
   Value bm = b.create<arith::ConstantIntOp>(loc, tile.getDimSize(0), 32);
   Value bn = b.create<arith::ConstantIntOp>(loc, tile.getDimSize(1), 32);
   Value grid = selection.outer.getStep(), pid = selection.outer.getLowerBound();
-  bool partialTiles = hivm::l1prefetch::nestedTileMode(selection.roles, selection.tile) ==
-                      hivm::l1prefetch::NestedTileMode::Partial;
+  bool partialTiles =
+      hivm::l1prefetch::nestedTileMode(selection.roles, selection.tile) ==
+      hivm::l1prefetch::NestedTileMode::Partial;
   Value rowBound = selection.rowBound;
   if (auto constant = hivm::l1prefetch::integer(rowBound))
     rowBound = b.create<arith::ConstantIntOp>(loc, *constant, 32);
@@ -994,8 +1053,9 @@ void normalizeNested(func::FuncOp func, Selection selection) {
   Value steps = b.create<arith::MulIOp>(loc, rounds, columns);
   auto loop = b.create<scf::ForOp>(loc, zero, steps, one);
   // The corresponding schema-2 launcher proves positive row/column task
-  // counts and their non-overflowing product (tiles_2d / metadata_bounded_tiles).
-  // Record only loop entry; do not infer ranges for arbitrary SSA factors.
+  // counts and their non-overflowing product (tiles_2d /
+  // metadata_bounded_tiles). Record only loop entry; do not infer ranges for
+  // arbitrary SSA factors.
   loop->setAttr(hivm::l1prefetch::kNonemptyTileStream, b.getUnitAttr());
   b.setInsertionPointToStart(loop.getBody());
   Value round = b.create<arith::DivSIOp>(loc, loop.getInductionVar(), columns);
@@ -1025,17 +1085,15 @@ void normalizeNested(func::FuncOp func, Selection selection) {
       mapping.map(op.getResult(0), mapping.lookupOrDefault(op.getOperand(0)));
       continue;
     }
-    auto selected = llvm::find_if(selection.loads, [&](auto load) {
-      return &op == load.getOperation();
-    });
+    auto selected = llvm::find_if(
+        selection.loads, [&](auto load) { return &op == load.getOperation(); });
     if (partialTiles && selected != selection.loads.end()) {
       // Preserve the proved GM extent. The allocated tile remains the physical
       // destination. Per-input padding independence proves that unused edges
       // are unobservable; no fill is needed on cube-side L1 or vector-side UB.
       auto dst = selected->getTarget().getDefiningOp<memref::SubViewOp>();
       b.create<hivm::LoadOp>(
-          loc, TypeRange{},
-          mapping.lookupOrDefault(selected->getSource()),
+          loc, TypeRange{}, mapping.lookupOrDefault(selected->getSource()),
           mapping.lookupOrDefault(dst.getSource()),
           hivm::PadModeAttr::get(func.getContext(), hivm::PadMode::PadNull),
           Value{});
@@ -1068,9 +1126,10 @@ struct L1PrefetchNormalizePass
     // Every accepted launcher checks positive grid dimensions and a bounded
     // grid product. Preserve their verified ABI identities through ID lowering.
     for (unsigned axis = 0; axis < 3; ++axis)
-      func.setArgAttr(layout->gridDim(axis).getArgNumber(),
-                      hivm::l1prefetch::kLaunchGridAxis,
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 32), axis));
+      func.setArgAttr(
+          layout->gridDim(axis).getArgNumber(),
+          hivm::l1prefetch::kLaunchGridAxis,
+          IntegerAttr::get(IntegerType::get(module.getContext(), 32), axis));
     if (func->hasAttr("l1_prefetch_ps.flat") ||
         func->hasAttr("l1_prefetch_ps.program"))
       normalizeFlat(func, *layout, accepted, *contract);
