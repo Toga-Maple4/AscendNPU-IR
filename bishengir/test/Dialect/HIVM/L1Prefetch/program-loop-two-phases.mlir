@@ -100,14 +100,14 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
       %subview_10 = memref.subview %alloc_8[0] [%59] [1] : memref<2xf32> to memref<?xf32, strided<[1]>>
       memref.copy %subview_9, %subview_10 : memref<?xf32, strided<[1], offset: ?>> to memref<?xf32, strided<[1]>>
       %63 = bufferization.to_tensor %alloc_8 restrict writable : memref<2xf32>
-      %broadcasted = linalg.broadcast ins(%54 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1] 
-      %broadcasted_11 = linalg.broadcast ins(%62 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0] 
+      %broadcasted = linalg.broadcast ins(%54 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1]
+      %broadcasted_11 = linalg.broadcast ins(%62 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0]
       %64 = arith.mulf %broadcasted, %broadcasted_11 : tensor<8192x2xf32>
       %65 = arith.addf %arg23, %64 : tensor<8192x2xf32>
-      %broadcasted_12 = linalg.broadcast ins(%63 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0] 
+      %broadcasted_12 = linalg.broadcast ins(%63 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0]
       %66 = arith.mulf %65, %broadcasted_12 : tensor<8192x2xf32>
       %67 = linalg.fill ins(%cst : f32) outs(%20 : tensor<8192xf32>) -> tensor<8192xf32>
-      %reduced = linalg.reduce ins(%66 : tensor<8192x2xf32>) outs(%67 : tensor<8192xf32>) dimensions = [1] 
+      %reduced = linalg.reduce ins(%66 : tensor<8192x2xf32>) outs(%67 : tensor<8192xf32>) dimensions = [1]
         (%in: f32, %init: f32) {
           %73 = arith.addf %in, %init : f32
           linalg.yield %73 : f32
@@ -206,23 +206,23 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
       memref.copy %subview_14, %subview_15 : memref<?xf32, strided<[1], offset: ?>> to memref<?xf32, strided<[1]>>
       %70 = bufferization.to_tensor %alloc_13 restrict writable : memref<2xf32>
       %71 = arith.mulf %59, %21 : tensor<8192xf32>
-      %broadcasted = linalg.broadcast ins(%71 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1] 
-      %broadcasted_16 = linalg.broadcast ins(%70 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0] 
+      %broadcasted = linalg.broadcast ins(%71 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1]
+      %broadcasted_16 = linalg.broadcast ins(%70 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0]
       %72 = arith.mulf %broadcasted, %broadcasted_16 : tensor<8192x2xf32>
       %73 = arith.addf %arg26, %72 : tensor<8192x2xf32>
-      %broadcasted_17 = linalg.broadcast ins(%69 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0] 
+      %broadcasted_17 = linalg.broadcast ins(%69 : tensor<2xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [0]
       %74 = arith.mulf %73, %broadcasted_17 : tensor<8192x2xf32>
       %75 = linalg.fill ins(%cst : f32) outs(%20 : tensor<8192xf32>) -> tensor<8192xf32>
-      %reduced = linalg.reduce ins(%74 : tensor<8192x2xf32>) outs(%75 : tensor<8192xf32>) dimensions = [1] 
+      %reduced = linalg.reduce ins(%74 : tensor<8192x2xf32>) outs(%75 : tensor<8192xf32>) dimensions = [1]
         (%in: f32, %init: f32) {
           %86 = arith.addf %in, %init : f32
           linalg.yield %86 : f32
         }
-      %broadcasted_18 = linalg.broadcast ins(%61 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1] 
+      %broadcasted_18 = linalg.broadcast ins(%61 : tensor<8192xf32>) outs(%0 : tensor<8192x2xf32>) dimensions = [1]
       %76 = arith.mulf %73, %broadcasted_18 : tensor<8192x2xf32>
       %77 = tensor.empty() : tensor<2xf32>
       %78 = linalg.fill ins(%cst : f32) outs(%77 : tensor<2xf32>) -> tensor<2xf32>
-      %reduced_19 = linalg.reduce ins(%76 : tensor<8192x2xf32>) outs(%78 : tensor<2xf32>) dimensions = [0] 
+      %reduced_19 = linalg.reduce ins(%76 : tensor<8192x2xf32>) outs(%78 : tensor<2xf32>) dimensions = [0]
         (%in: f32, %init: f32) {
           %86 = arith.addf %in, %init : f32
           linalg.yield %86 : f32
@@ -245,4 +245,3 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
     return
   }
 }
-

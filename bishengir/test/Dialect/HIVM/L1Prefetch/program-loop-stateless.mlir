@@ -106,14 +106,14 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
       memref.copy %subview_8, %subview_9 : memref<?xf32, strided<[1], offset: ?>> to memref<?xf32, strided<[1]>>
       %51 = bufferization.to_tensor %alloc_7 restrict writable : memref<1xf32>
       %expanded = tensor.expand_shape %48 [[0, 1]] output_shape [16384, 1] : tensor<16384xf32> into tensor<16384x1xf32>
-      %broadcasted = linalg.broadcast ins(%51 : tensor<1xf32>) outs(%0 : tensor<16384x1xf32>) dimensions = [0] 
+      %broadcasted = linalg.broadcast ins(%51 : tensor<1xf32>) outs(%0 : tensor<16384x1xf32>) dimensions = [0]
       %52 = arith.mulf %expanded, %broadcasted : tensor<16384x1xf32>
       %53 = arith.addf %1, %52 : tensor<16384x1xf32>
       %expanded_10 = tensor.expand_shape %47 [[0, 1]] output_shape [16384, 1] : tensor<16384xf32> into tensor<16384x1xf32>
       %54 = arith.mulf %53, %expanded_10 : tensor<16384x1xf32>
       %55 = tensor.empty() : tensor<1xf32>
       %56 = linalg.fill ins(%cst : f32) outs(%55 : tensor<1xf32>) -> tensor<1xf32>
-      %reduced = linalg.reduce ins(%54 : tensor<16384x1xf32>) outs(%56 : tensor<1xf32>) dimensions = [0] 
+      %reduced = linalg.reduce ins(%54 : tensor<16384x1xf32>) outs(%56 : tensor<1xf32>) dimensions = [0]
         (%in: f32, %init: f32) {
           %61 = arith.addf %in, %init : f32
           linalg.yield %61 : f32
@@ -130,4 +130,3 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
     return
   }
 }
-

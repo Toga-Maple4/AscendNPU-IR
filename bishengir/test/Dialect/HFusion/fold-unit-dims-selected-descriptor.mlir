@@ -22,7 +22,7 @@ func.func @selected(%src: memref<1x128x64xf16>, %rows: index, %cols: index) -> t
 
 func.func @unselected(%src: memref<1x128x64xf16>, %rows: index, %cols: index) -> tensor<1x128x64xf16> attributes {program_split.transformed} {
   %dst = memref.alloc() : memref<1x128x64xf16>
-  
+
   %s = memref.subview %src[0, 0, 0] [1, %rows, %cols] [1, 1, 1] : memref<1x128x64xf16> to memref<1x?x?xf16, strided<[8192, 64, 1]>>
   %d = memref.subview %dst[0, 0, 0] [1, %rows, %cols] [1, 1, 1] : memref<1x128x64xf16> to memref<1x?x?xf16, strided<[8192, 64, 1]>>
   memref.copy %s, %d : memref<1x?x?xf16, strided<[8192, 64, 1]>> to memref<1x?x?xf16, strided<[8192, 64, 1]>>

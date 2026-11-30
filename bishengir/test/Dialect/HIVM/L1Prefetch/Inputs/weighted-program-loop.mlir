@@ -87,7 +87,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
       %40 = arith.mulf %inserted_slice, %inserted_slice_20 : tensor<8192xf32>
       %41 = bufferization.alloc_tensor() : tensor<f32>
       %42 = linalg.fill ins(%cst_1 : f32) outs(%41 : tensor<f32>) -> tensor<f32>
-      %reduced = linalg.reduce ins(%40 : tensor<8192xf32>) outs(%42 : tensor<f32>) dimensions = [0] 
+      %reduced = linalg.reduce ins(%40 : tensor<8192xf32>) outs(%42 : tensor<f32>) dimensions = [0]
         (%in: f32, %init: f32) {
           %60 = arith.addf %in, %init : f32
           linalg.yield %60 : f32
@@ -100,7 +100,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
       %extracted_22 = tensor.extract %44[%c0] : tensor<1xf32>
       %45 = bufferization.alloc_tensor() : tensor<f32>
       %46 = linalg.fill ins(%cst_1 : f32) outs(%45 : tensor<f32>) -> tensor<f32>
-      %reduced_23 = linalg.reduce ins(%inserted_slice_20 : tensor<8192xf32>) outs(%46 : tensor<f32>) dimensions = [0] 
+      %reduced_23 = linalg.reduce ins(%inserted_slice_20 : tensor<8192xf32>) outs(%46 : tensor<f32>) dimensions = [0]
         (%in: f32, %init: f32) {
           %60 = arith.addf %in, %init : f32
           linalg.yield %60 : f32
@@ -136,4 +136,3 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
     return
   }
 }
-
