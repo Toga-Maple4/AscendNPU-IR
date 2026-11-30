@@ -77,7 +77,13 @@ template<class T> void check(int64_t rows, int64_t cols, int64_t src_stride,
   T *src=static_cast<T*>(std::aligned_alloc(32, (src_n*sizeof(T)+31)/32*32));
   T *dst=static_cast<T*>(std::aligned_alloc(32, (dst_n*sizeof(T)+31)/32*32));
   assert(src && dst);
-  for (size_t i=0;i<src_n;++i) src[i]=static_cast<T>((i*17+i/37)%251);
+  for (size_t i=0;i<src_n;++i) {
+    // Both halves must survive the 64-bit DMA's uint32_t pointer adaptation.
+    if constexpr (sizeof(T) == 8)
+      src[i]=static_cast<T>((uint64_t(i) << 40) ^ 0x12345678ABCDEF01ULL);
+    else
+      src[i]=static_cast<T>((i*17+i/37)%251);
+  }
   std::fill(dst,dst+dst_n,static_cast<T>(-1));
   memref_t<T,2> s={src,src,offset,{rows,cols},{src_stride,1}};
   memref_t<T,2> d={dst,dst,offset,{rows,cols},{dst_stride,1}};
@@ -109,6 +115,12 @@ template<class T> void check(int64_t rows, int64_t cols, int64_t src_stride,
   std::free(src);std::free(dst);
 }
 int main() {
+  check<int8_t>(3,64,96,64,0,{3});
+  check<int16_t>(3,32,48,32,0,{3});
+  check<int32_t>(4096,8,16,8,0,{4095,1});
+  check<int64_t>(3,8,12,8,0,{3});
+  check<uint64_t>(3,5,12,8,0,{1,1,1}); // unaligned live width
+
   check<float>(16,2048,8192,2048,0,{16}); // recovered FP32
   check<uint16_t>(16,4096,16384,4096,0,{16}); // original FP16
   check<float>(3,16,48,24,8,{3}); // nonzero offset and gaps in both spaces

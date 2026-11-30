@@ -34,14 +34,18 @@ protected:
           %count = arith.constant 4 : i32
           return
         }
-      })mlir", &context);
+      })mlir",
+                                         &context);
     ASSERT_TRUE(module);
     func = *module->getOps<func::FuncOp>().begin();
     ASSERT_TRUE(KernelLayout::get(func));
   }
   AcceptedFacts persistent() {
-    AcceptedFacts facts{AccessSchedule::Persistent, {}, func.getArgument(4),
-                        func.getArgument(5), func.getArgument(6)};
+    AcceptedFacts facts{AccessSchedule::Persistent,
+                        {},
+                        func.getArgument(4),
+                        func.getArgument(5),
+                        func.getArgument(6)};
     facts.roles.inputs.push_back(func.getArgument(2));
     facts.roles.output = func.getArgument(3);
     facts.roles.stride = func.front().front().getResult(0);
@@ -73,7 +77,8 @@ TEST_F(L1ProofTest, ReaderRejectsMalformedFieldSetWithoutRelyingOnDigest) {
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, facts)));
   ASSERT_TRUE(succeeded(decodeAcceptedFacts(func, layout)));
   Builder b(&context);
-  replaceField("rows", b.getDictionaryAttr({b.getNamedAttr("arg", b.getI32IntegerAttr(4))}));
+  replaceField("rows", b.getDictionaryAttr(
+                           {b.getNamedAttr("arg", b.getI32IntegerAttr(4))}));
   EXPECT_TRUE(failed(decodeAcceptedFacts(func, layout)));
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, facts)));
   NamedAttrList fields(func->getAttrOfType<DictionaryAttr>(kAcceptedFacts));
@@ -91,8 +96,10 @@ TEST_F(L1ProofTest, CountsAllowPublicGridConstantButNotProgramId) {
     bool allowed = index < 10;
     EXPECT_EQ(succeeded(publishAcceptedFacts(func, facts)), allowed);
     ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
-    for (StringRef field : {"logical_programs", "persistent_steps", "row_tasks"}) {
-      replaceField(field, b.getDictionaryAttr({b.getNamedAttr("arg", b.getI32IntegerAttr(index))}));
+    for (StringRef field :
+         {"logical_programs", "persistent_steps", "row_tasks"}) {
+      replaceField(field, b.getDictionaryAttr({b.getNamedAttr(
+                              "arg", b.getI32IntegerAttr(index))}));
       EXPECT_EQ(succeeded(decodeAcceptedFacts(func, layout)), allowed);
       ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
     }
@@ -103,10 +110,14 @@ TEST_F(L1ProofTest, CountsAllowPublicGridConstantButNotProgramId) {
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, facts)));
   EXPECT_TRUE(succeeded(decodeAcceptedFacts(func, layout)));
   // Shared result IDs are valid: every ID must be used, not used exactly once.
-  EXPECT_EQ(std::next(func.front().begin())->getAttrOfType<DictionaryAttr>(kValueRoles).size(), 1u);
+  EXPECT_EQ(std::next(func.front().begin())
+                ->getAttrOfType<DictionaryAttr>(kValueRoles)
+                .size(),
+            1u);
   facts.roles.stride = func.getArgument(4);
   EXPECT_TRUE(failed(publishAcceptedFacts(func, facts)));
-  replaceField("stride", b.getDictionaryAttr({b.getNamedAttr("arg", b.getI32IntegerAttr(4))}));
+  replaceField("stride", b.getDictionaryAttr(
+                             {b.getNamedAttr("arg", b.getI32IntegerAttr(4))}));
   EXPECT_TRUE(failed(decodeAcceptedFacts(func, layout)));
 }
 
@@ -114,26 +125,29 @@ TEST_F(L1ProofTest, FactFailuresExplainTheBrokenObligation) {
   auto layout = *KernelLayout::get(func);
   Builder builder(&context);
   auto expectFailure = [&](StringRef expected) {
+    SCOPED_TRACE(expected.str());
     std::string reason;
     EXPECT_TRUE(failed(decodeAcceptedFacts(func, layout, &reason)));
     EXPECT_NE(reason.find(expected.str()), std::string::npos) << reason;
   };
   expectFailure("missing accepted-facts dictionary");
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
-  replaceField("logical_programs", builder.getDictionaryAttr(
-      {builder.getNamedAttr("arg", builder.getI32IntegerAttr(10))}));
+  replaceField("logical_programs",
+               builder.getDictionaryAttr({builder.getNamedAttr(
+                   "arg", builder.getI32IntegerAttr(10))}));
   expectFailure("persistent counts");
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
-  replaceField("row_tasks", builder.getDictionaryAttr(
-      {builder.getNamedAttr("result", builder.getStringAttr("missing"))}));
+  replaceField("row_tasks", builder.getDictionaryAttr({builder.getNamedAttr(
+                                "result", builder.getStringAttr("missing"))}));
   expectFailure("row_tasks must reference an i32 value");
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
   replaceField("extra", builder.getUnitAttr());
   expectFailure("field count disagrees with the schedule");
   ASSERT_TRUE(succeeded(publishAcceptedFacts(func, persistent())));
   // An unreferenced result ID is different from a duplicate role reference.
-  std::next(func.front().begin())->setAttr(kValueRoles, builder.getDictionaryAttr(
-      {builder.getNamedAttr("unused", builder.getI32IntegerAttr(0))}));
+  std::next(func.front().begin())
+      ->setAttr(kValueRoles, builder.getDictionaryAttr({builder.getNamedAttr(
+                                 "unused", builder.getI32IntegerAttr(0))}));
   expectFailure("unreferenced value-role ID");
 }
 
@@ -158,7 +172,8 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
           : (tensor<8xf32>, memref<8xf32>) -> ()
         return
       }
-    })mlir", &context);
+    })mlir",
+                                       &context);
   ASSERT_TRUE(module);
   func = *module->getOps<func::FuncOp>().begin();
   Builder builder(&context);
@@ -177,7 +192,8 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
   // Test the handoff boundary directly, not semantic recognition. Rebind after
   // deliberate damage so each inner check is exercised past the digest gate.
   auto bindProof = [&] {
-    func->setAttr("l1_prefetch_ps.proof",
+    func->setAttr(
+        "l1_prefetch_ps.proof",
         builder.getStringAttr(mlir::hivm::l1PrefetchPSFingerprint(func)));
   };
   bindProof();
@@ -189,6 +205,7 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
     return success();
   });
   auto expectFailure = [&](StringRef expected) {
+    SCOPED_TRACE(expected.str());
     bindProof();
     diagnostic.clear();
     EXPECT_TRUE(failed(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
@@ -205,13 +222,14 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
   alloc->setAttr("l1_prefetch_ps.padding", unit);
   expectFailure("padding guard must contain only a fill and yield");
   alloc->removeAttr("l1_prefetch_ps.padding");
-  // Non-Program schedules still reject multiple stores at the handoff,
-  // before the generic materializer can see them.
+  // Flat and Program both preserve every proved completion store. The
+  // handoff must not reintroduce the retired single-output restriction.
   auto store =
       *func.getOps<bufferization::MaterializeInDestinationOp>().begin();
   OpBuilder storeBuilder(store);
   auto duplicate = storeBuilder.clone(*store);
-  expectFailure("expected one completion store");
+  bindProof();
+  EXPECT_TRUE(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
   duplicate->erase();
   // Moving the tensor view under an otherwise valid guard breaks parentage.
   OpBuilder opBuilder(&context);
@@ -371,3 +389,99 @@ TEST_F(L1ProofTest, SharedAddressDag) {
   EXPECT_FALSE(equality.equal(left, wrong));
 }
 } // namespace
+
+TEST_F(L1ProofTest, ScalarAccountingChecksEveryKnownWriteTarget) {
+  context.loadDialect<linalg::LinalgDialect>();
+  module = parseSourceString<ModuleOp>(R"mlir(
+    module {
+      func.func @scalar(%lock: memref<?xi8>, %workspace: memref<?xi8>,
+                        %input: memref<?xf32>, %output: memref<?xf32>,
+                        %gx: i32, %gy: i32, %gz: i32,
+                        %px: i32, %py: i32, %pz: i32)
+          attributes {ascend.memory.pointer_args_noalias} {
+        %zero = arith.constant 0 : index
+        %value = memref.load %input[%zero] : memref<?xf32>
+        %local = memref.alloc() : memref<4xf32>
+        memref.copy %input, %local : memref<?xf32> to memref<4xf32>
+        linalg.fill ins(%value : f32) outs(%local : memref<4xf32>)
+        return
+      }
+    })mlir",
+                                       &context);
+  ASSERT_TRUE(module);
+  func = *module->getOps<func::FuncOp>().begin();
+  auto layout = KernelLayout::get(func);
+  ASSERT_TRUE(layout);
+  // Establish the same caller premise as the common analysis entry.
+  ASSERT_TRUE(
+      func->hasAttrOfType<UnitAttr>("ascend.memory.pointer_args_noalias"));
+  auto copy = *func.getOps<memref::CopyOp>().begin();
+  auto fill = *func.getOps<linalg::FillOp>().begin();
+  Value local = copy.getTarget();
+  auto check = [&] {
+    EffectInventory inventory(func);
+    llvm::SmallPtrSet<Operation *, 8> accounted;
+    accounted.insert(copy);
+    accounted.insert(fill);
+    return accountReadOnlyScalars(*layout, inventory, accounted);
+  };
+  EXPECT_TRUE(check());
+  // Merely accounting a copy or fill does not prove readonly GM storage.
+  copy.getTargetMutable().assign(func.getArgument(2));
+  EXPECT_FALSE(check());
+  copy.getTargetMutable().assign(local);
+  fill.getOutputsMutable().assign(ValueRange{func.getArgument(2)});
+  EXPECT_FALSE(check());
+  fill.getOutputsMutable().assign(ValueRange{local});
+  EXPECT_TRUE(check());
+}
+
+TEST_F(L1ProofTest, ScalarConditionalInheritsOnlyPreservedEnclosingDomain) {
+  context.loadDialect<scf::SCFDialect>();
+  module = parseSourceString<ModuleOp>(R"mlir(
+    module {
+      func.func @domain(%pid: i32, %flag: i1) {
+        %zero = arith.constant 0 : i32
+        %one = arith.constant 1 : i32
+        %entry = scf.if %flag -> (i32) {
+          %quotient = arith.divsi %one, %pid : i32
+          scf.yield %quotient : i32
+        } else {
+          scf.yield %one : i32
+        }
+        scf.for %iv = %zero to %pid step %one : i32 {
+          %delta = scf.if %flag -> (i32) {
+            %quotient = arith.divsi %one, %pid : i32
+            scf.yield %quotient : i32
+          } else {
+            scf.yield %one : i32
+          }
+        }
+        return
+      }
+    })mlir",
+                                       &context);
+  ASSERT_TRUE(module);
+  func = *module->getOps<func::FuncOp>().begin();
+  auto loop = *func.getOps<scf::ForOp>().begin();
+  auto entry = *func.getOps<scf::IfOp>().begin();
+  auto nested = *loop.getBody()->getOps<scf::IfOp>().begin();
+  auto prove = [&](Value value, bool preserveLoop) {
+    SmallVector<Block *> blocks{&func.front()};
+    if (preserveLoop)
+      blocks.push_back(loop.getBody());
+    DependencyProof proof(func, func.getArguments(), blocks);
+    proof.allowScalarConditionals();
+    return proof.check(value);
+  };
+  // Keeping the inner branch does not make a zero-trip peer execute the loop.
+  EXPECT_FALSE(prove(nested.getResult(0), false));
+  EXPECT_TRUE(prove(nested.getResult(0), true));
+  EXPECT_TRUE(prove(entry.getResult(0), false));
+  // A genuinely speculatable branch remains usable in a widened domain.
+  auto division =
+      *nested.getThenRegion().front().getOps<arith::DivSIOp>().begin();
+  division.setOperand(1,
+                      division.getLhs()); // Constant one, nonzero and not -1.
+  EXPECT_TRUE(prove(nested.getResult(0), false));
+}

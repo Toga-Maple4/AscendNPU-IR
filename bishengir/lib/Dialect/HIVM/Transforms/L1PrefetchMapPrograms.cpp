@@ -308,6 +308,7 @@ struct L1PrefetchMapProgramsPass
                         !launch.getAs<IntegerAttr>("jagged_copy") &&
                         !launch.contains("flat_tile") &&
                         !launch.contains("program_tile") &&
+                        !launch.contains("program_loop") &&
                         !launch.contains("persistent_runtime"))) {
       func.emitError(
           "L1 pipeline error: inconsistent transformed launch metadata");
@@ -439,6 +440,28 @@ struct L1PrefetchMapProgramsPass
       func.emitError("program-split missing jagged pair stride");
       return signalPassFailure();
     }
+    if (launch.contains("program_loop")) {
+      auto vectorStride = launch.getAs<IntegerAttr>("ordinary_vector_stride");
+      auto mapping = launch.getAs<StringAttr>("program_mapping");
+      if (!pairStride || pairStride.getInt() <= 0 || !vectorStride ||
+          vectorStride.getInt() != 2 * pairStride.getInt() || !mapping ||
+          mapping.getValue() != "ordinary_aiv_order") {
+        func.emitError("program-split missing Program-loop pair stride");
+        return signalPassFailure();
+      }
+      // Preserve complete logical programs, including their state
+      // initialization and post-loop stores, in each resident pair. Flattening
+      // only the selected inner loop would carry one program's accumulator into
+      // the next program.
+      Value stride =
+          rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt(), 32);
+      auto resident =
+          rewriter.create<scf::ForOp>(loc, physicalId, halfGrid, stride);
+      rewriter.setInsertionPointToStart(resident.getBody());
+      Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
+      physicalId =
+          rewriter.create<arith::AddIOp>(loc, resident.getInductionVar(), zero);
+    }
     physicalId.getDefiningOp()->setAttr("program_split.physical_id",
                                         rewriter.getUnitAttr());
 
@@ -457,10 +480,18 @@ struct L1PrefetchMapProgramsPass
     Value subBlock = rewriter.create<GetSubBlockIdxOp>(loc).getResult();
     Value subBlockId =
         rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), subBlock);
-    Value logicalOffset =
-        rewriter.create<arith::MulIOp>(loc, subBlockId, halfGrid);
-    Value logicalId32 =
-        rewriter.create<arith::AddIOp>(loc, physicalId, logicalOffset);
+    Value logicalId32;
+    if (launch.contains("program_loop")) {
+      // Pair b owns ordinary virtual AIV streams 2*b and 2*b+1.
+      Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
+      Value first = rewriter.create<arith::MulIOp>(loc, physicalId, two);
+      logicalId32 = rewriter.create<arith::AddIOp>(loc, first, subBlockId);
+    } else {
+      Value logicalOffset =
+          rewriter.create<arith::MulIOp>(loc, subBlockId, halfGrid);
+      logicalId32 =
+          rewriter.create<arith::AddIOp>(loc, physicalId, logicalOffset);
+    }
     Value logicalId = rewriter.create<arith::ExtSIOp>(
         loc, rewriter.getI64Type(), logicalId32);
     logicalId.getDefiningOp()->setAttr("program_split.logical_id",
@@ -472,7 +503,10 @@ struct L1PrefetchMapProgramsPass
       op->moveBefore(scopeBody, scopeBody->end());
     rewriter.setInsertionPointToEnd(scopeBody);
     rewriter.create<scope::ReturnOp>(loc);
-    if (failed(normalizeResidentTileStream(
+    // ProgramLoop already wraps complete programs in the resident pair loop.
+    // Other schedules retain their existing flattened tile-stream mapping.
+    if (!launch.contains("program_loop") &&
+        failed(normalizeResidentTileStream(
             vectorScope, selectedInput[0], logicalId, physicalId, halfGrid,
             (launch.contains("flat_tile") || launch.contains("program_tile"))
                 ? logicalMark.getSrc()

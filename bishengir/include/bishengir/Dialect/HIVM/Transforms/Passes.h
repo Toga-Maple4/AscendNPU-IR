@@ -64,6 +64,7 @@ namespace mlir {
 
 namespace hivm {
 std::unique_ptr<Pass> createL1PrefetchAnalyzePass();
+std::unique_ptr<Pass> createL1PrefetchAnalyzePass(bool ordinaryAutoBlockify);
 std::unique_ptr<Pass> createL1PrefetchNormalizePass();
 /// Create a pass to infer the core type of each function.
 std::unique_ptr<Pass> createInferFuncCoreTypePass();

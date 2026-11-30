@@ -1,0 +1,2 @@
+// REQUIRES: enable-lir-compile
+// RUN: %python %S/Inputs/check_program_loop_dependency_domains.py %S/program-loop-paired-domains.mlir %S/Inputs/ancestor-program-loop.mlir bishengir-opt bishengir-compile %t

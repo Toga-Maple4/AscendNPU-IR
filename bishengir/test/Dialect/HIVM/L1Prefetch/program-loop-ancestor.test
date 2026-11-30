@@ -1,0 +1,1 @@
+// RUN: python3 %S/Inputs/check_program_loop_ancestor.py %S/Inputs/ancestor-program-loop.mlir bishengir-opt

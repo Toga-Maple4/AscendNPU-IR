@@ -3,6 +3,7 @@
 #define BISHENGIR_L1PREFETCH_ANALYSIS_UTILS_H
 
 #include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -107,6 +108,13 @@ inline bool isMappedTanhCall(Operation *op) {
   return isMappedTanh(map) && &map.getMapper().front().front() == op;
 }
 
+struct LoadedLoopDomain {
+  enum class Kind { None, Unique, Ambiguous };
+  Kind kind = Kind::None;
+  scf::ForOp outer;
+  memref::LoadOp begin, end;
+};
+
 struct EffectInventory {
   explicit EffectInventory(func::FuncOp func) {
     func.walk([&](Operation *op) {
@@ -122,7 +130,7 @@ struct EffectInventory {
       if (auto v = dyn_cast<memref::AllocOp>(op))
         allocs.push_back(v);
       if (auto v = dyn_cast<memref::LoadOp>(op))
-        metadataLoads.push_back(v);
+        scalarLoads.push_back(v);
       if (auto v = dyn_cast<memref::SubViewOp>(op))
         views.push_back(v);
       if (auto v = dyn_cast<memref::ReinterpretCastOp>(op))
@@ -141,7 +149,8 @@ struct EffectInventory {
   SmallVector<scf::IfOp> ifs;
   SmallVector<memref::CopyOp> copies;
   SmallVector<memref::AllocOp> allocs;
-  SmallVector<memref::LoadOp> metadataLoads;
+  // Scalar reads acquire a role only after a schedule proves their use.
+  SmallVector<memref::LoadOp> scalarLoads;
   SmallVector<memref::SubViewOp> views;
   SmallVector<memref::ReinterpretCastOp> bases;
   SmallVector<bufferization::ToTensorOp> tensors;
@@ -149,6 +158,24 @@ struct EffectInventory {
   SmallVector<tensor::ExtractSliceOp> slices;
   SmallVector<linalg::FillOp> fills;
   bool hasUnsupportedOperation() const { return unsupportedOperation; }
+
+  // Dispatch evidence only: the offset-bounded proof must still establish
+  // adjacent, stable metadata and the complete loop/partition relationships.
+  LoadedLoopDomain loadedLoopDomain(func::FuncOp func) const {
+    LoadedLoopDomain domain;
+    for (auto loop : loops) {
+      if (loop->getParentOp() != func)
+        continue;
+      auto begin = loop.getLowerBound().getDefiningOp<memref::LoadOp>();
+      auto end = loop.getUpperBound().getDefiningOp<memref::LoadOp>();
+      if (!begin || !end)
+        continue;
+      if (domain.kind == LoadedLoopDomain::Kind::Unique)
+        return {LoadedLoopDomain::Kind::Ambiguous, {}, {}, {}};
+      domain = {LoadedLoopDomain::Kind::Unique, loop, begin, end};
+    }
+    return domain;
+  }
 
 private:
   // Structural operations are checked by the existing ownership proofs and the
@@ -169,6 +196,38 @@ private:
   bool unsupportedOperation = false;
 };
 
+// Select an outer program loop with direct input acquisition. Descendant loops
+// remain unchanged AIV payload; their complete effects are still inventoried.
+// This is dispatch only, not an execution-domain or movement proof.
+inline scf::ForOp programPayloadLoop(func::FuncOp func,
+                                     const EffectInventory &inventory) {
+  auto hasDirectLoad = [&](scf::ForOp candidate) {
+    return llvm::any_of(inventory.copies, [&](memref::CopyOp copy) {
+      if (copy->getParentOp() != candidate)
+        return false;
+      auto sub = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+      auto alloc = (sub ? Value(sub.getSource()) : copy.getTarget())
+                       .getDefiningOp<memref::AllocOp>();
+      return alloc && alloc.getType().getRank() >= 1;
+    });
+  };
+  // Retain all phases in source order. A single containing row loop may own
+  // a prefix and an inner input stream; its structural proof is separate.
+  for (scf::ForOp candidate : func.getOps<scf::ForOp>()) {
+    if (hasDirectLoad(candidate))
+      return candidate;
+    // The ancestor ordinal construction requires a fixed positive i32 step.
+    // Leave the existing grid-strided nested schedule on its original route.
+    auto step = getConstantIntValue(candidate.getStep());
+    if (step && *step > 0 &&
+        candidate.getInductionVar().getType().isInteger(32))
+      for (scf::ForOp inner : candidate.getBody()->getOps<scf::ForOp>())
+        if (hasDirectLoad(inner))
+          return inner;
+  }
+  return {};
+}
+
 // Account operation identities proved by a recognizer; a type or a metadata tag
 // alone never authorizes a memory effect. Containers are traversed recursively.
 inline bool
@@ -186,9 +245,86 @@ hasOnlyAccountedEffects(func::FuncOp func,
   return valid;
 }
 
-inline bool hasStagingEffects(func::FuncOp func, EffectInventory &inventory,
-                              ArrayRef<scf::IfOp> padding,
-                              ArrayRef<memref::LoadOp> metadata = {}) {
+// Strip only understood storage views. Geometry consumers still check the
+// exact view shape separately; this helper never proves an address or extent.
+inline Value storageViewSource(Value value) {
+  Operation *op = value.getDefiningOp();
+  if (auto view = dyn_cast_or_null<memref::ReinterpretCastOp>(op))
+    return view.getSource();
+  if (auto view = dyn_cast_or_null<memref::SubViewOp>(op))
+    return view.getSource();
+  if (auto view = dyn_cast_or_null<memref::CastOp>(op))
+    return view.getSource();
+  return {};
+}
+
+inline Value storageRoot(Value value) {
+  while (Value source = storageViewSource(value))
+    value = source;
+  return value;
+}
+
+// The caller supplies the ABI layout after the common noalias admission gate.
+// Recognizers prove copy/fill ownership and execution order; accounting their
+// identities alone is NOT proof that they cannot write scalar input storage.
+// Recheck that boundary here for every write class we account: copies and
+// memory fills target private allocations, and all completion stores target
+// public roots distinct from the scalar roots. The subsequent effects walk
+// rejects all other writes (including memref.store/atomics/unknown calls).
+// Scalar reads retain their AIV execution domain. Accounting alone grants no
+// AIC cloning: address reproduction must additionally preserve that domain.
+inline bool
+accountReadOnlyScalars(KernelLayout &layout, const EffectInventory &inventory,
+                       llvm::SmallPtrSetImpl<Operation *> &accounted) {
+  if (inventory.scalarLoads.empty())
+    return true;
+  auto privateStorage = [&](Value value) {
+    auto alloc = storageRoot(value).getDefiningOp<memref::AllocOp>();
+    return alloc && llvm::is_contained(inventory.allocs, alloc);
+  };
+  for (auto copy : inventory.copies)
+    if (!privateStorage(copy.getTarget()))
+      return false;
+  for (auto fill : inventory.fills)
+    for (Value output : fill.getOutputs())
+      if (isa<MemRefType>(output.getType()) && !privateStorage(output))
+        return false;
+  SmallVector<Value> outputs;
+  for (auto store : inventory.stores) {
+    Value root = storageRoot(store.getDest());
+    if (!layout.isPublic(root))
+      return false;
+    outputs.push_back(root);
+  }
+  for (auto load : inventory.scalarLoads) {
+    if (accounted.contains(load))
+      continue; // Explicitly proved partition metadata.
+    Value root = storageRoot(load.getMemRef());
+    if (!layout.isPublic(root) || llvm::is_contained(outputs, root))
+      return false;
+    accounted.insert(load);
+  }
+  return true;
+}
+
+// Return the violated obligation rather than losing scalar-storage failures in
+// the generic effects diagnostic. Program adds its existing schedule prefix;
+// the other schedules retain the shared-effects reason convention.
+inline StringRef
+accountedEffectsFailure(func::FuncOp func, KernelLayout &layout,
+                        const EffectInventory &inventory,
+                        llvm::SmallPtrSetImpl<Operation *> &accounted) {
+  if (!accountReadOnlyScalars(layout, inventory, accounted))
+    return "unproved_scalar_read_storage";
+  if (!hasOnlyAccountedEffects(func, accounted))
+    return "unmodelled_memory_dependency";
+  return {};
+}
+
+inline StringRef stagingEffectsFailure(func::FuncOp func, KernelLayout &layout,
+                                       EffectInventory &inventory,
+                                       ArrayRef<scf::IfOp> padding,
+                                       ArrayRef<memref::LoadOp> metadata = {}) {
   llvm::SmallPtrSet<Operation *, 32> accounted;
   // These containers have already passed this schedule's exact structural
   // proof. Accounting for a container does not skip walking its body.
@@ -215,7 +351,7 @@ inline bool hasStagingEffects(func::FuncOp func, EffectInventory &inventory,
         }))
       accounted.insert(fill);
   }
-  return hasOnlyAccountedEffects(func, accounted);
+  return accountedEffectsFailure(func, layout, inventory, accounted);
 }
 
 inline bool initializationPrecedesRead(Operation *fill, memref::CopyOp copy,
@@ -401,21 +537,32 @@ inline Value ceilDivBound(Value value, int64_t tile) {
 // ND L1->UB encodes a 12-bit burst count and a 16-bit burst length in
 // 32-byte blocks. A contiguous physical row must contain whole blocks; row
 // counts need no alignment. Physical capacity belongs to PlanMemory.
+// Integer payloads use the same byte-copy templates; no numerical conversion
+// is performed. Widths are the exported DMA ABI types, not operator
+// eligibility.
 inline bool validTile(MemRefType tile, unsigned inputs) {
-  if (!tile || !tile.hasStaticShape() || tile.getRank() != 2 || !inputs ||
-      !(tile.getElementType().isF16() || tile.getElementType().isBF16() ||
-        tile.getElementType().isF32()) ||
+  if (!tile || !tile.hasStaticShape() || tile.getRank() < 2 || !inputs ||
+      !isGroupedL1DMAElementType(tile.getElementType()) ||
       !tile.getLayout().isIdentity() || tile.getMemorySpace())
     return false;
-  int64_t rows = tile.getDimSize(0), cols = tile.getDimSize(1);
+  int64_t rows = tile.getDimSize(tile.getRank() - 2);
+  int64_t cols = tile.getDimSize(tile.getRank() - 1);
   if (rows <= 0 || cols <= 0 || cols % (256 / tile.getElementTypeBitWidth()) ||
       rows > 4095 ||
       cols / (256 / tile.getElementTypeBitWidth()) >
           std::numeric_limits<uint16_t>::max())
     return false;
-  return rows <= std::numeric_limits<int64_t>::max() /
-                     tile.getElementTypeBitWidth() / kL1BanksPerInput / inputs /
-                     cols;
+  // Higher ranks are lowered by the existing library-rank pass to loops
+  // around the same 2D descriptor. Bound each descriptor above and the complete
+  // reservation below; leading dimensions are not additional DMA burst rows.
+  int64_t remaining = std::numeric_limits<int64_t>::max() /
+                      tile.getElementTypeBitWidth() / kL1BanksPerInput / inputs;
+  for (int64_t extent : tile.getShape()) {
+    if (extent <= 0 || extent > remaining)
+      return false;
+    remaining /= extent;
+  }
+  return true;
 }
 
 } // namespace mlir::hivm::l1prefetch
@@ -426,9 +573,10 @@ namespace mlir::hivm {
 std::string analyzeNestedTileCandidate(func::FuncOp func,
                                        l1prefetch::KernelLayout &layout,
                                        l1prefetch::EffectInventory &inventory);
-std::string analyzeJaggedTileCandidate(func::FuncOp func,
-                                       l1prefetch::KernelLayout &layout,
-                                       l1prefetch::EffectInventory &inventory);
+std::string
+analyzeJaggedTileCandidate(func::FuncOp func, l1prefetch::KernelLayout &layout,
+                           l1prefetch::EffectInventory &inventory,
+                           const l1prefetch::LoadedLoopDomain &domain);
 } // namespace mlir::hivm
 
 #endif

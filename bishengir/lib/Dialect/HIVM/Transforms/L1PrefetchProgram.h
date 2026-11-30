@@ -5,15 +5,21 @@
 #include "L1PrefetchAddress.h"
 #include "L1PrefetchDependencies.h"
 #include "L1PrefetchFacts.h"
+#include "L1PrefetchLoopNest.h"
+#include "L1PrefetchRetainedEffects.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HFusion/IR/HFusion.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 
 namespace mlir::hivm::l1prefetch {
 
-// The AIC may reproduce scalar address calculations, but never tensor
-// computation or a value read from memory. Original arithmetic is unchanged.
-inline bool programAddress(Value value, func::FuncOp func,
-                           KernelLayout &layout) {
+// The AIC may reproduce scalar address calculations and explicitly proved
+// stable reads in their original execution domain, never tensor computation.
+inline bool programAddress(Value value, func::FuncOp func, KernelLayout &layout,
+                           ArrayRef<Operation *> stableReads = {},
+                           bool scalarConditionals = false) {
   SmallVector<Value> roots;
   for (BlockArgument arg : func.getArguments())
     if (arg.getArgNumber() >= layout.publicBegin() &&
@@ -24,8 +30,90 @@ inline bool programAddress(Value value, func::FuncOp func,
   // normalizeFlat keeps them inside its valid-program guard; materialization
   // reproduces that guard before the address. Runtime divisors need no invented
   // range: their original execution condition is retained.
-  DependencyProof proof(func, roots, {&func.getBody().front()});
+  DependencyProof proof(func, roots, {&func.getBody().front()}, nullptr,
+                        stableReads);
+  if (scalarConditionals)
+    proof.allowScalarConditionals();
   return proof.check(value);
+}
+
+// A Program loop may reproduce an address from public ABI values, the original
+// row IV and pure arithmetic in the same row-loop execution domain.
+// Loop-carried tensor accumulators are deliberately not roots.
+inline bool programLoopAddress(Value value, func::FuncOp func,
+                               KernelLayout &layout, scf::ForOp loop) {
+  SmallVector<Value> roots{loop.getInductionVar()};
+  auto ancestor = dyn_cast<scf::ForOp>(loop->getParentOp());
+  if (ancestor)
+    roots.push_back(ancestor.getInductionVar());
+  for (BlockArgument arg : func.getArguments())
+    if (arg.getArgNumber() >= layout.publicBegin() &&
+        (isa<IntegerType, IndexType>(arg.getType()) ||
+         (layout.isPublic(arg) && isa<MemRefType>(arg.getType()))))
+      roots.push_back(arg);
+  SmallVector<Value> invariantRoots(roots.begin() + 1, roots.end());
+  SmallVector<Block *> preserved{&func.getBody().front()};
+  if (ancestor)
+    preserved.push_back(ancestor.getBody());
+  // Invariance does not require speculation. Materialization reconstructs
+  // these scalar recurrences only inside this peer's original loop domain.
+  SmallVector<Block *> invariantBlocks(preserved);
+  invariantBlocks.push_back(loop.getBody());
+  DependencyProof invariantProof(func.getOperation(), invariantRoots,
+                                 invariantBlocks);
+  invariantProof.allowScalarConditionals();
+  for (auto induction : scalarInductions(loop, invariantProof))
+    roots.push_back(induction.argument);
+  preserved.push_back(loop.getBody());
+  DependencyProof proof(func.getOperation(), roots, preserved);
+  proof.allowScalarConditionals();
+  return proof.check(value);
+}
+
+// Equal executed loop domains are needed because the shared synchronization
+// schedule has one ordinal per paired consumer. Track the verified early ABI
+// program-ID arguments as well as lowered GetBlockIdxOp values. Equality of
+// symbolic spans alone is insufficient: translated signed bounds may overflow.
+inline bool dependsOnProgramSchedule(Value value, KernelLayout &layout) {
+  SmallVector<Value> pending{value};
+  llvm::SmallPtrSet<Operation *, 16> seen;
+  while (!pending.empty()) {
+    Value current = pending.pop_back_val();
+    for (unsigned axis = 0; axis < 3; ++axis)
+      if (current == layout.programId(axis))
+        return true;
+    Operation *def = current.getDefiningOp();
+    if (!def)
+      continue;
+    if (isa<GetBlockIdxOp>(def))
+      return true;
+    if (seen.insert(def).second) {
+      llvm::append_range(pending, def->getOperands());
+      for (Region &region : def->getRegions())
+        region.walk([&](Operation *nested) {
+          llvm::append_range(pending, nested->getOperands());
+        });
+    }
+  }
+  return false;
+}
+
+inline LogicalResult proveProgramLoopTripSpan(scf::ForOp loop,
+                                              KernelLayout &layout,
+                                              std::string &reason) {
+  // Each valid adjacent peer evaluates its original bounds. If they differ,
+  // materialization derives exact i64 trip counts and balances their maximum;
+  // no symbolic span, sign or translated-bound equivalence is assumed.
+  if (!programAddress(loop.getLowerBound(),
+                      loop->getParentOfType<func::FuncOp>(), layout, {},
+                      true) ||
+      !programAddress(loop.getUpperBound(),
+                      loop->getParentOfType<func::FuncOp>(), layout, {},
+                      true)) {
+    reason = "program_loop_unreproducible_execution_domain";
+    return failure();
+  }
+  return success();
 }
 
 // Follow the dimension containing invalid rows, rather than recognizing a
@@ -110,18 +198,69 @@ inline bool hasUnobservableRowPadding(bufferization::ToTensorOp input,
   return reachesStore;
 }
 
+// Signed min/max cannot exceed these compositional upper bounds. No cast,
+// subtraction or multiplication is assumed nonnegative or non-wrapping here.
+inline std::optional<int64_t> programExtentUpperBound(OpFoldResult extent) {
+  if (auto constant = getConstantIntValue(extent))
+    return constant;
+  Value value = cast<Value>(extent);
+  if (auto op = value.getDefiningOp<arith::MinSIOp>()) {
+    auto lhs = programExtentUpperBound(op.getLhs());
+    auto rhs = programExtentUpperBound(op.getRhs());
+    if (lhs && rhs)
+      return std::min(*lhs, *rhs);
+    return lhs ? lhs : rhs;
+  }
+  if (auto op = value.getDefiningOp<arith::MaxSIOp>()) {
+    auto lhs = programExtentUpperBound(op.getLhs());
+    auto rhs = programExtentUpperBound(op.getRhs());
+    if (lhs && rhs)
+      return std::max(*lhs, *rhs);
+  }
+  return std::nullopt;
+}
+
+// Dual signed bound proof. Unknown leaves contribute no sign/range facts;
+// only explicit min/max compositions and literal constants establish bounds.
+inline std::optional<int64_t> programExtentLowerBound(OpFoldResult extent) {
+  if (auto constant = getConstantIntValue(extent))
+    return constant;
+  Value value = cast<Value>(extent);
+  if (auto op = value.getDefiningOp<arith::MaxSIOp>()) {
+    auto lhs = programExtentLowerBound(op.getLhs());
+    auto rhs = programExtentLowerBound(op.getRhs());
+    if (lhs && rhs)
+      return std::max(*lhs, *rhs);
+    return lhs ? lhs : rhs;
+  }
+  if (auto op = value.getDefiningOp<arith::MinSIOp>()) {
+    auto lhs = programExtentLowerBound(op.getLhs());
+    auto rhs = programExtentLowerBound(op.getRhs());
+    if (lhs && rhs)
+      return std::min(*lhs, *rhs);
+  }
+  return std::nullopt;
+}
+
 // Transfers retain the original rectangle. Only its descriptor bounds need
 // proving; the original scalar address expressions are cloned unchanged.
-inline bool boundedProgramExtent(OpFoldResult extent, int64_t limit) {
+inline bool boundedProgramExtent(OpFoldResult extent, int64_t limit,
+                                 bool allowComposedClamp = false) {
   if (auto value = getConstantIntValue(extent))
     return *value >= 0 && *value <= limit;
   Value value = cast<Value>(extent);
   if (auto clamp = value.getDefiningOp<arith::MaxSIOp>()) {
-    if (!isInt(clamp.getRhs(), 0))
-      return false;
-    auto upper = clamp.getLhs().getDefiningOp<arith::MinSIOp>();
-    if (upper && integer(upper.getRhs()) && *integer(upper.getRhs()) <= limit &&
-        *integer(upper.getRhs()) >= 0)
+    if (isInt(clamp.getRhs(), 0)) {
+      auto upper = clamp.getLhs().getDefiningOp<arith::MinSIOp>();
+      if (upper && integer(upper.getRhs()) &&
+          *integer(upper.getRhs()) <= limit && *integer(upper.getRhs()) >= 0)
+        return true;
+    }
+  }
+  if (allowComposedClamp) {
+    auto lower = programExtentLowerBound(extent);
+    auto upper = programExtentUpperBound(extent);
+    if (lower && upper && *lower >= 0 && *upper <= limit)
       return true;
   }
   auto sub = value.getDefiningOp<arith::SubIOp>();
@@ -160,18 +299,64 @@ inline bool initializesPartialRectangle(Value condition,
 // remapped to input shapes. Selection is restricted by transport/lifetime
 // capabilities, not by the identity of its arithmetic operations.
 inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
-                                        EffectInventory &inventory) {
-  if (!inventory.loops.empty() || !inventory.metadataLoads.empty())
+                                        EffectInventory &inventory,
+                                        scf::ForOp loop = {}) {
+  auto ancestor =
+      loop ? dyn_cast<scf::ForOp>(loop->getParentOp()) : scf::ForOp{};
+  if ((!loop && !inventory.loops.empty()) ||
+      (loop && loop->getParentOp() != func &&
+       (!ancestor || ancestor->getParentOp() != func)))
     return "program_unmodelled_memory_dependency";
+  if (ancestor) {
+    if (!canExposeProgramInnerLoop(ancestor, loop))
+      return "program_loop_unpreservable_prefix_storage";
+    auto step = getConstantIntValue(ancestor.getStep());
+    if (!ancestor.getInductionVar().getType().isInteger(32) || !step ||
+        *step <= 0 ||
+        !programAddress(ancestor.getLowerBound(), func, layout, {}, true) ||
+        !programAddress(ancestor.getUpperBound(), func, layout, {}, true))
+      return "program_loop_unreproducible_ancestor_domain";
+    // The selected inner stream currently has one uniform domain per row.
+    // Empty/inactive rows participate without evaluating their prefix values.
+    if (dependsOnProgramSchedule(loop.getLowerBound(), layout) ||
+        dependsOnProgramSchedule(loop.getUpperBound(), layout))
+      return "program_loop_unproved_uniform_inner_domain";
+  }
+  auto ordinaryStride =
+      func->getAttrOfType<IntegerAttr>("l1_prefetch_ps.ordinary_vector_stride");
+  if (loop && (!ordinaryStride || ordinaryStride.getInt() <= 0 ||
+               ordinaryStride.getInt() % 2))
+    return "program_loop_missing_ordinary_blockify_provenance";
+  Operation *payload = loop ? loop.getOperation() : func.getOperation();
+  auto inPayload = [&](Operation *op) { return op->getParentOp() == payload; };
+  // Only the selected loads move. Nested control, side inputs and stores stay
+  // in the original program subtree and retain their execution conditions.
+  auto retainedPayload = [&](Operation *op) {
+    return op->getParentOp() == func || (loop && func->isAncestor(op));
+  };
   if (inventory.stores.empty())
     return "program_missing_completion_store";
+  // Read-only scalar inputs may participate in address calculation. Their
+  // storage stability is proved against every accounted writer below, and the
+  // full effects walk still rejects unknown writes. Only unconditional entry
+  // reads may be reproduced: normalizeFlat retains the valid-program guard.
+  llvm::SmallPtrSet<Operation *, 16> stableReadProof;
+  if (!accountReadOnlyScalars(layout, inventory, stableReadProof))
+    return "program_unproved_scalar_read_storage";
+  SmallVector<Operation *> stableReads;
+  for (auto load : inventory.scalarLoads)
+    if (load->getParentOp() == func && stableReadProof.contains(load))
+      stableReads.push_back(load);
+  auto address = [&](Value value) {
+    return loop ? programLoopAddress(value, func, layout, loop)
+                : programAddress(value, func, layout, stableReads);
+  };
   SmallVector<Value> outputs;
   for (auto store : inventory.stores) {
     auto view = accessView(store.getDest());
-    if (!view || store->getParentOp() != func ||
-        !layout.isPublic(view.getSource()))
+    if (!view || !retainedPayload(store) || !layout.isPublic(view.getSource()))
       return "program_unmodelled_output_access";
-    outputs.push_back(view.getSource());
+    outputs.push_back(storageRoot(store.getDest()));
   }
   SmallVector<memref::CopyOp> selected;
   MemRefType tile;
@@ -179,43 +364,65 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
     auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
                      .getDefiningOp<memref::AllocOp>();
-    if (!alloc || alloc.getType().getRank() != 2)
+    // Complete ordinary-order programs may contain in-place side inputs.
+    // Only read-only sources may be selected for early AIC acquisition.
+    if (loop && llvm::is_contained(outputs, storageRoot(copy.getSource())))
+      continue;
+    if (!alloc || !inPayload(copy) ||
+        (alloc.getType().getRank() < 2 &&
+         !(loop && alloc.getType().getRank() == 1)))
       continue;
     if (!tile)
       tile = alloc.getType();
     if (alloc.getType() == tile)
       selected.push_back(copy);
   }
-  if (!validTile(tile, selected.size()))
+  if (loop && selected.empty())
+    return "program_no_readonly_selected_input";
+  if (!loop && tile && tile.getRank() > 2)
+    return "program_unproved_inter_program_write_partition";
+  auto transportTile =
+      tile && tile.getRank() == 1
+          ? MemRefType::get({1, tile.getDimSize(0)}, tile.getElementType())
+          : tile;
+  if (!validTile(transportTile, selected.size()))
     return "program_unsupported_selected_tile";
   AccessRoles roles;
   // The singular contract output is representative: collectSelection also
   // chooses the last store. Aliasing and completion account for ALL stores.
-  auto reason =
-      deriveAccessRoles(func, layout, AccessSchedule::Program, selected,
-                        inventory.stores.back(), {}, {}, {}, tile, roles);
+  auto reason = deriveAccessRoles(
+      func, layout,
+      loop ? AccessSchedule::ProgramLoop : AccessSchedule::Program, selected,
+      inventory.stores.back(), {}, {}, {}, tile, roles);
   if (!reason.empty())
     return reason;
   llvm::SmallPtrSet<Operation *, 16> accounted;
   SmallVector<Operation *> padding;
   SmallVector<memref::CopyOp> preservePadding;
   AddressEquivalence equivalence;
+  if (loop)
+    for (scf::ForOp retained : inventory.loops)
+      accounted.insert(retained); // The effects walk still visits every body.
   for (auto copy : selected) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
     auto base = accessView(copy.getSource());
     auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
                      .getDefiningOp<memref::AllocOp>();
-    if (!base || copy->getParentOp() != func ||
-        base.getStaticSizes() != tile.getShape() ||
-        base.getOffsets().size() != 1 ||
-        !programAddress(base.getOffsets().front(), func, layout) ||
+    if (!base || !inPayload(copy) || base.getStaticSizes() != tile.getShape() ||
+        base.getOffsets().size() != 1 || !address(base.getOffsets().front()) ||
         cast<MemRefType>(base.getType()).getElementType() !=
             tile.getElementType())
       return "program_unmodelled_access_dependency";
     auto strides = base.getMixedStrides();
-    if (strides.size() != 2 || getConstantIntValue(strides[1]) != 1)
+    if (strides.size() != unsigned(tile.getRank()) ||
+        getConstantIntValue(strides.back()) != 1)
       return "program_unsupported_transfer_layout";
+    // Every leading stride participates in the reproduced source descriptor,
+    // even though only the penultimate stride is a 2D DMA runtime role.
+    for (OpFoldResult stride : strides)
+      if (auto value = dyn_cast<Value>(stride); value && !address(value))
+        return "program_unmodelled_access_dependency";
     SmallVector<OpFoldResult> sizes;
     bool fullOverwrite = !src && !dst;
     if (fullOverwrite) {
@@ -232,19 +439,24 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
         return "program_unproved_live_rectangle";
       sizes = src.getMixedSizes();
     }
+    SmallVector<int64_t> zeroOffsets(tile.getRank(), 0);
+    SmallVector<int64_t> unitStrides(tile.getRank(), 1);
     if (!fullOverwrite &&
-        (sizes.size() != 2 || sizes != dst.getMixedSizes() ||
-         !boundedProgramExtent(sizes[0], tile.getDimSize(0)) ||
-         !boundedProgramExtent(sizes[1], tile.getDimSize(1)) ||
-         src.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
-         dst.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
-         src.getStaticStrides() != ArrayRef<int64_t>{1, 1} ||
-         dst.getStaticStrides() != ArrayRef<int64_t>{1, 1}))
+        (sizes.size() != unsigned(tile.getRank()) ||
+         sizes != dst.getMixedSizes() ||
+         src.getStaticOffsets() != ArrayRef<int64_t>(zeroOffsets) ||
+         dst.getStaticOffsets() != ArrayRef<int64_t>(zeroOffsets) ||
+         src.getStaticStrides() != ArrayRef<int64_t>(unitStrides) ||
+         dst.getStaticStrides() != ArrayRef<int64_t>(unitStrides)))
       return "program_unproved_live_rectangle";
+    for (unsigned dim = 0; dim < sizes.size(); ++dim)
+      if (!boundedProgramExtent(sizes[dim], tile.getDimSize(dim),
+                                loop || tile.getRank() > 2))
+        return "program_unproved_live_rectangle";
     Value live = dyn_cast<Value>(sizes[0]);
     for (OpFoldResult size : sizes)
       if (auto value = dyn_cast<Value>(size))
-        if (!programAddress(value, func, layout))
+        if (!address(value))
           return "program_unproved_live_rectangle";
     if (llvm::is_contained(outputs, base.getSource()))
       return "unproved_pointer_overlap";
@@ -262,11 +474,11 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
             fill.getOutputs().size() != 1 || fill.getOutputs().front() != alloc)
           return "program_unproved_padding";
         if (guard) {
-          if (guard->getParentOp() != func || guard.getNumResults() ||
+          if (!inPayload(guard) || guard.getNumResults() ||
               !guard.getElseRegion().empty() ||
               std::distance(guard.getThenRegion().front().begin(),
                             guard.getThenRegion().front().end()) != 2 ||
-              !programAddress(guard.getCondition(), func, layout))
+              !address(guard.getCondition()))
             return "program_unproved_padding";
           fillGuard = guard;
           initialization = guard;
@@ -275,7 +487,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
         } else {
           // A static partial rectangle has an unconditional initialization.
           // Preserve it in the same AIV buffer; no padding value is assumed.
-          if (fill->getParentOp() != func)
+          if (!inPayload(fill))
             return "program_unproved_padding";
           initialization = fill;
         }
@@ -285,7 +497,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     }
     if (!tensor || (!initialization && !fullOverwrite))
       return "program_observable_or_unproved_padding";
-    if (tensor->getParentOp() != func || !copy->isBeforeInBlock(tensor))
+    if (!inPayload(tensor) || !copy->isBeforeInBlock(tensor))
       return "program_unproved_initialization_order";
     // Removing initialization is safe only when the copy overwrites its live
     // rows before tensor computation reads them. A later fill would also change
@@ -298,8 +510,10 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     // preserve its padding; no runtime divisibility premise or assumed pad
     // value replaces that obligation.
     if (!fullOverwrite &&
-        (getConstantIntValue(sizes[1]) != tile.getDimSize(1) || !live ||
-         !hasUnobservableRowPadding(tensor, live, func))) {
+        (loop || tile.getRank() > 2 ||
+         getConstantIntValue(sizes.back()) !=
+             tile.getDimSize(tile.getRank() - 1) ||
+         !live || !hasUnobservableRowPadding(tensor, live, func))) {
       if (fillGuard && !initializesPartialRectangle(fillGuard.getCondition(),
                                                     sizes, tile, equivalence))
         return "program_unproved_padding";
@@ -319,29 +533,40 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       continue;
     auto src = accessView(copy.getSource());
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-    auto alloc = dst ? dst.getSource().getDefiningOp<memref::AllocOp>()
-                     : memref::AllocOp();
+    Value target = dst ? Value(dst.getSource()) : copy.getTarget();
+    auto alloc = target.getDefiningOp<memref::AllocOp>();
+    auto inProgram = retainedPayload;
     if (!src || !layout.isPublic(src.getSource()) ||
-        llvm::is_contained(outputs, src.getSource()) || !alloc ||
-        copy->getParentOp() != func || alloc->getParentOp() != func)
+        (!loop && llvm::is_contained(outputs, src.getSource())) || !alloc ||
+        (loop ? !inProgram(copy) : copy->getParentOp() != func) ||
+        (loop ? !inProgram(alloc) : alloc->getParentOp() != func) ||
+        alloc->getBlock() != copy->getBlock())
       return "program_unmodelled_side_input";
     for (Operation *user : alloc->getUsers()) {
-      if (user == dst.getOperation())
+      if (user == (dst ? dst.getOperation() : copy.getOperation()))
         continue;
       if (auto tensor = dyn_cast<bufferization::ToTensorOp>(user)) {
-        if (tensor->getParentOp() != func || !copy->isBeforeInBlock(tensor))
+        if ((loop ? !inProgram(tensor) : tensor->getParentOp() != func) ||
+            tensor->getBlock() != copy->getBlock() ||
+            !copy->isBeforeInBlock(tensor))
           return "program_unmodelled_side_input";
         accounted.insert(tensor);
       } else if (auto fill = dyn_cast<linalg::FillOp>(user)) {
         auto guard = dyn_cast<scf::IfOp>(fill->getParentOp());
-        if (!guard || guard->getParentOp() != func || guard.getNumResults() ||
-            !guard.getElseRegion().empty() ||
-            std::distance(guard.getThenRegion().front().begin(),
-                          guard.getThenRegion().front().end()) != 2 ||
-            !guard->isBeforeInBlock(copy))
+        if (guard) {
+          if ((loop ? !inProgram(guard) : guard->getParentOp() != func) ||
+              guard->getBlock() != copy->getBlock() || guard.getNumResults() ||
+              !guard.getElseRegion().empty() ||
+              std::distance(guard.getThenRegion().front().begin(),
+                            guard.getThenRegion().front().end()) != 2 ||
+              !guard->isBeforeInBlock(copy))
+            return "program_unmodelled_side_input";
+          accounted.insert(guard);
+        } else if (fill->getBlock() != copy->getBlock() ||
+                   !fill->isBeforeInBlock(copy)) {
           return "program_unmodelled_side_input";
+        }
         accounted.insert(fill);
-        accounted.insert(guard);
       } else
         return "program_unmodelled_side_input";
     }
@@ -350,13 +575,72 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   }
   for (auto store : inventory.stores)
     accounted.insert(store);
-  if (!hasOnlyAccountedEffects(func, accounted))
-    return "program_unmodelled_memory_dependency";
+  if (loop)
+    func.walk([&](Operation *op) {
+      // Conditional containers stay in their original AIV control flow; the
+      // effects walk still checks every operation in both branches.
+      if (isa<scf::IfOp>(op))
+        accounted.insert(op);
+      // Both barrier spellings lower to PIPE_ALL on this original AIV stream:
+      // GPUToHFusion -> HFusionToHIVM. This is a local pipeline fence, not
+      // a grid synchronization premise. Keep its exact position and execution.
+      if (isa<gpu::BarrierOp, hfusion::BarrierOp>(op))
+        accounted.insert(op);
+    });
+  if (loop)
+    func.walk([&](Operation *op) {
+      // AllocTensorOp's contract guarantees a new, nonaliasing local buffer;
+      // its optional copy reads a tensor value. This retained allocation has
+      // no external writer and is not authorized for movement or cloning.
+      if (isa<bufferization::AllocTensorOp>(op) ||
+          isRetainedReadOnlyTensorInput(op, [&](Value value) {
+            Value root = storageRoot(value);
+            return layout.isPublic(root) && !llvm::is_contained(outputs, root);
+          }))
+        accounted.insert(op);
+    });
+  if (auto reason = accountedEffectsFailure(func, layout, inventory, accounted);
+      !reason.empty())
+    return ("program_" + reason).str();
   OpBuilder builder(func.getContext());
+  AccessSchedule schedule =
+      loop ? AccessSchedule::ProgramLoop : AccessSchedule::Program;
+  Value loopStep;
+  if (loop) {
+    if (!loop.getInductionVar().getType().isInteger(32))
+      return "program_loop_unsupported_induction_width";
+    loopStep = loop.getStep();
+    if (!getConstantIntValue(loopStep) || *getConstantIntValue(loopStep) <= 0)
+      return "program_loop_unsupported_step";
+    std::string domainReason;
+    if (failed(proveProgramLoopTripSpan(loop, layout, domainReason)))
+      return domainReason;
+  }
   if (failed(publishAcceptedFacts(
-          func, {AccessSchedule::Program, roles, {}, {}, {}})))
+          func,
+          {schedule,
+           roles,
+           {},
+           {},
+           {},
+           loopStep,
+           loop ? ordinaryStride : IntegerAttr(),
+           loop ? builder.getBoolAttr(
+                      dependsOnProgramSchedule(loop.getLowerBound(), layout) ||
+                      dependsOnProgramSchedule(loop.getUpperBound(), layout))
+                : BoolAttr(),
+           loop ? builder.getBoolAttr(bool(ancestor)) : BoolAttr()})))
     return "inconsistent_accepted_facts";
   func->setAttr("l1_prefetch_ps.program", builder.getUnitAttr());
+  if (loop) {
+    func->setAttr("l1_prefetch_ps.program_loop", builder.getUnitAttr());
+    loop->setAttr("l1_prefetch_ps.program_loop_loop", builder.getUnitAttr());
+    if (ancestor)
+      ancestor->setAttr("l1_prefetch_ps.program_loop_ancestor",
+                        builder.getUnitAttr());
+  }
+  for (Operation *load : stableReads)
+    load->setAttr("l1_prefetch_ps.stable_read", builder.getUnitAttr());
   for (auto copy : selected) {
     copy->setAttr("l1_prefetch_ps.load", builder.getUnitAttr());
     if (llvm::is_contained(preservePadding, copy))

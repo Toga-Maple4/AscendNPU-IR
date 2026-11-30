@@ -1,4 +1,5 @@
-//===- HFusionGeneralize.cpp ---- convert hfusionOp To linalg.generic ------------------===//
+//===- HFusionGeneralize.cpp ---- convert hfusionOp To linalg.generic
+//------------------===//
 //
 // Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,16 +41,17 @@ public:
   void runOnOperation() override;
 };
 
-void HFusionGeneralizePass::runOnOperation() {
-  auto module = getOperation();
-  // Cumsum cancellation detector (runs in the active RegBase HFusion pipeline, on the
-  // clean pre-fusion IR where cumsum's result is still consumed by a bare
-  // linalg.elemwise_binary<sub>). Tag a float 2D dim0 cumsum whose result feeds a
-  // subtraction (X - cumsum(X), e.g. dg): fp32 cancellation amplifies the scan's
-  // rounding error -> must use the TwoSum-compensated template. The "needs_compensation"
-  // attr is copied to the VCumsumOp by HFusionToHIVMCumOp and read by
-  // VCumsumOp::getOpLibraryCallName (appends "_comp").
-  module.walk([&](hfusion::CumsumOp c) {
+} // namespace
+
+void mlir::hfusion::markCumulativeNumericalRequirements(Operation *root) {
+  // Cumsum cancellation detector (runs in the active RegBase HFusion pipeline,
+  // on the clean pre-fusion IR where cumsum's result is still consumed by a
+  // bare linalg.elemwise_binary<sub>). Tag a float 2D dim0 cumsum whose result
+  // feeds a subtraction (X - cumsum(X), e.g. dg): fp32 cancellation amplifies
+  // the scan's rounding error -> must use the TwoSum-compensated template. The
+  // "needs_compensation" attr is copied to the VCumsumOp by HFusionToHIVMCumOp
+  // and read by VCumsumOp::getOpLibraryCallName (appends "_comp").
+  root->walk([&](hfusion::CumsumOp c) {
     auto resTy = dyn_cast<ShapedType>(c->getResult(0).getType());
     llvm::ArrayRef<int64_t> cumDims = c.getCumDims();
     // Compensation scope (must mirror the available "_comp" template symbols):
@@ -72,8 +74,10 @@ void HFusionGeneralizePass::runOnOperation() {
 
     auto isBufferizationOp = [](hfusion::CumsumOp cumsumOp) {
       // 1. Trace Backward to find the input subview and copy
-      auto toTensorOp = cumsumOp.getOperand().getDefiningOp<bufferization::ToTensorOp>();
-      if (!toTensorOp) return false;
+      auto toTensorOp =
+          cumsumOp.getOperand().getDefiningOp<bufferization::ToTensorOp>();
+      if (!toTensorOp)
+        return false;
 
       Value allocMemref = toTensorOp.getMemref();
       memref::CopyOp copyOp = nullptr;
@@ -86,15 +90,18 @@ void HFusionGeneralizePass::runOnOperation() {
             if (auto copy = dyn_cast<mlir::memref::CopyOp>(subViewUser)) {
               if (copy.getTarget() == subViewDst.getResult()) {
                 copyOp = copy;
-                srcSubView = copy.getSource().getDefiningOp<memref::SubViewOp>();
+                srcSubView =
+                    copy.getSource().getDefiningOp<memref::SubViewOp>();
                 break;
               }
             }
           }
         }
-        if (copyOp) break;
+        if (copyOp)
+          break;
       }
-      if (!copyOp || !srcSubView) return false;
+      if (!copyOp || !srcSubView)
+        return false;
 
       // 2. Trace Forward through users to find the valid destination chain
       // This explicitly handles the "multiple users of cumsum" condition
@@ -104,37 +111,52 @@ void HFusionGeneralizePass::runOnOperation() {
         if (auto extractSliceOp = dyn_cast<tensor::ExtractSliceOp>(user)) {
           // Check if this slice feeds into a materialize operation
           for (auto sliceUser : extractSliceOp.getResult().getUsers()) {
-            if (auto matOp = dyn_cast<bufferization::MaterializeInDestinationOp>(sliceUser)) {
+            if (auto matOp =
+                    dyn_cast<bufferization::MaterializeInDestinationOp>(
+                        sliceUser)) {
               if (matOp.getSource() == extractSliceOp.getResult()) {
-                if (auto dstSubView = matOp.getDest().getDefiningOp<memref::SubViewOp>()) {
-                  // 1. Get the subview representing the local destination slot of the copy operation
-                  auto localAllocDstSubview = copyOp.getTarget().getDefiningOp<memref::SubViewOp>();
-                  if (!localAllocDstSubview) continue;
+                if (auto dstSubView =
+                        matOp.getDest().getDefiningOp<memref::SubViewOp>()) {
+                  // 1. Get the subview representing the local destination slot
+                  // of the copy operation
+                  auto localAllocDstSubview =
+                      copyOp.getTarget().getDefiningOp<memref::SubViewOp>();
+                  if (!localAllocDstSubview)
+                    continue;
 
                   // 2. Strict size & stride equality across all domains
                   // (They must all slice a block of the same dimensions)
-                  const bool sizesMatch = (srcSubView.getMixedSizes() == extractSliceOp.getMixedSizes() &&
-                                           dstSubView.getMixedSizes() == extractSliceOp.getMixedSizes());
+                  const bool sizesMatch = (srcSubView.getMixedSizes() ==
+                                               extractSliceOp.getMixedSizes() &&
+                                           dstSubView.getMixedSizes() ==
+                                               extractSliceOp.getMixedSizes());
 
-                  const bool stridesMatch = (srcSubView.getMixedStrides() == extractSliceOp.getMixedStrides() &&
-                                             dstSubView.getMixedStrides() == extractSliceOp.getMixedStrides());
+                  const bool stridesMatch =
+                      (srcSubView.getMixedStrides() ==
+                           extractSliceOp.getMixedStrides() &&
+                       dstSubView.getMixedStrides() ==
+                           extractSliceOp.getMixedStrides());
 
                   // 3. Offset cross-verification:
-                  // The offset into the scratchpad %alloc during the copy step MUST match the
-                  // offset extracted from the tensor domain after the cumsum step.
-                  const bool offsetsMatch = (localAllocDstSubview.getMixedOffsets() == extractSliceOp.getMixedOffsets());
+                  // The offset into the scratchpad %alloc during the copy step
+                  // MUST match the offset extracted from the tensor domain
+                  // after the cumsum step.
+                  const bool offsetsMatch =
+                      (localAllocDstSubview.getMixedOffsets() ==
+                       extractSliceOp.getMixedOffsets());
 
                   if (sizesMatch && stridesMatch && offsetsMatch) {
-                      // Found a valid sub-graph matching the pattern
-                      matchingMatOp = matOp;
-                      break;
+                    // Found a valid sub-graph matching the pattern
+                    matchingMatOp = matOp;
+                    break;
                   }
                 }
               }
             }
           }
         }
-        if (matchingMatOp) break;
+        if (matchingMatOp)
+          break;
       }
 
       return matchingMatOp ? true : false;
@@ -154,6 +176,12 @@ void HFusionGeneralizePass::runOnOperation() {
     if (cancel)
       c->setAttr("needs_compensation", UnitAttr::get(c->getContext()));
   });
+}
+
+namespace {
+void HFusionGeneralizePass::runOnOperation() {
+  auto module = getOperation();
+  hfusion::markCumulativeNumericalRequirements(module);
   module.walk([&](hfusion::GatherOp op) {
     IRRewriter rewriter(op->getContext());
     rewriter.setInsertionPoint(op);

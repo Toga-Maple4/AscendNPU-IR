@@ -126,13 +126,14 @@ REGISTE_DMA_L1_LOAD(2, float);
 REGISTE_DMA_L1_LOAD(2, bfloat16_t);
 }
 
-// New-L1-only entry points. Keep every legacy helper and export above unchanged.
-// Internal linkage prevents stock weak template bodies from replacing this code.
+// New-L1-only entry points. Keep every legacy helper and export above
+// unchanged. Internal linkage prevents stock weak template bodies from
+// replacing this code.
 template <typename T>
 static __aicore__ __attribute__((always_inline)) void
 load_gm_to_cbuf_2d_program_split_core(memref_t<__gm__ T, 2> *src,
-                        memref_t<__cbuf__ T, 2> *dst,
-                        pad_t pad_mode = pad_t::PAD_NONE) {
+                                      memref_t<__cbuf__ T, 2> *dst,
+                                      pad_t pad_mode = pad_t::PAD_NONE) {
   if (is_no_op<2>(src->sizes)) {
     return;
   }
@@ -156,23 +157,30 @@ load_gm_to_cbuf_2d_program_split_core(memref_t<__gm__ T, 2> *src,
   const int64_t dst_row_bytes = dst->strides[0] * sizeof(T);
   constexpr int64_t max_length_or_dst_stride = (1LL << 21) - 1;
   constexpr int64_t max_src_stride = (1LL << 40) - 1;
-  if (pad_mode == pad_t::PAD_NONE &&
-      src->strides[1] == 1 && dst->strides[1] == 1 &&
-      row_bytes > 0 && row_bytes % L1_ALIGN_BYTES == 0 &&
-      src_row_bytes >= row_bytes && dst_row_bytes >= row_bytes &&
-      dst_row_bytes % L1_ALIGN_BYTES == 0 &&
+  if (pad_mode == pad_t::PAD_NONE && src->strides[1] == 1 &&
+      dst->strides[1] == 1 && row_bytes > 0 &&
+      row_bytes % L1_ALIGN_BYTES == 0 && src_row_bytes >= row_bytes &&
+      dst_row_bytes >= row_bytes && dst_row_bytes % L1_ALIGN_BYTES == 0 &&
       row_bytes <= max_length_or_dst_stride &&
       src_row_bytes <= max_src_stride &&
       dst_row_bytes <= max_length_or_dst_stride &&
-      reinterpret_cast<uint64_t>(src->aligned + src->offset) % L1_ALIGN_BYTES == 0 &&
-      reinterpret_cast<uint64_t>(dst->aligned + dst->offset) % L1_ALIGN_BYTES == 0) {
+      reinterpret_cast<uint64_t>(src->aligned + src->offset) % L1_ALIGN_BYTES ==
+          0 &&
+      reinterpret_cast<uint64_t>(dst->aligned + dst->offset) % L1_ALIGN_BYTES ==
+          0) {
     for (int64_t row = 0; row < src->sizes[0]; row += INTRIN_MAX_BURST_CNT) {
       const int64_t remaining = src->sizes[0] - row;
-      const uint16_t count = remaining < INTRIN_MAX_BURST_CNT
-                                 ? remaining : INTRIN_MAX_BURST_CNT;
+      const uint16_t count =
+          remaining < INTRIN_MAX_BURST_CNT ? remaining : INTRIN_MAX_BURST_CNT;
+      // Match the ordinary DMA helper's B64 transport: the intrinsic accepts
+      // 32-bit pointers, while all transfer geometry is already byte-valued.
+      // Pointer reinterpretation copies both halves without changing values.
+      using CopyType = std::conditional_t<sizeof(T) == BYTES_B64, uint32_t, T>;
       INTRINSIC(copy_gm_to_cbuf_align_v2,
-                dst->aligned + dst->offset + row * dst->strides[0],
-                src->aligned + src->offset + row * src->strides[0],
+                reinterpret_cast<__cbuf__ CopyType *>(
+                    dst->aligned + dst->offset + row * dst->strides[0]),
+                reinterpret_cast<__gm__ CopyType *>(src->aligned + src->offset +
+                                                    row * src->strides[0]),
                 0, count, static_cast<uint32_t>(row_bytes), 0, 0, true, 0,
                 static_cast<uint64_t>(src_row_bytes),
                 static_cast<uint32_t>(dst_row_bytes));
@@ -195,8 +203,8 @@ _mlir_ciface_load_gm_to_cbuf_2d_half_program_split(
 
 __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_load_gm_to_cbuf_2d_bfloat16_t_program_split(
-    memref_t<__gm__ bfloat16_t, 2> *src,
-    memref_t<__cbuf__ bfloat16_t, 2> *dst, pad_t pad_mode) {
+    memref_t<__gm__ bfloat16_t, 2> *src, memref_t<__cbuf__ bfloat16_t, 2> *dst,
+    pad_t pad_mode) {
   load_gm_to_cbuf_2d_program_split_core(src, dst, pad_mode);
 }
 
@@ -206,4 +214,24 @@ _mlir_ciface_load_gm_to_cbuf_2d_float_program_split(
     pad_t pad_mode) {
   load_gm_to_cbuf_2d_program_split_core(src, dst, pad_mode);
 }
+// Integer payloads are transported byte-for-byte, using the identical bounded
+// rectangle helper as floating-point payloads. Keep a complete typed ABI for
+// the integer widths already exported by the ordinary DMA and ND L1->UB
+// helpers.
+#define REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(TYPE)                              \
+  __aicore__ __attribute__((always_inline)) void                               \
+      _mlir_ciface_load_gm_to_cbuf_2d_##TYPE##_program_split(                  \
+          memref_t<__gm__ TYPE, 2> *src, memref_t<__cbuf__ TYPE, 2> *dst,      \
+          pad_t pad_mode) {                                                    \
+    load_gm_to_cbuf_2d_program_split_core(src, dst, pad_mode);                 \
+  }
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(int8_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(uint8_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(int16_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(uint16_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(int32_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(uint32_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(int64_t)
+REGISTER_PROGRAM_SPLIT_INTEGER_LOAD(uint64_t)
+#undef REGISTER_PROGRAM_SPLIT_INTEGER_LOAD
 }

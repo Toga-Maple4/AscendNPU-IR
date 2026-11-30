@@ -6,7 +6,14 @@
 
 namespace mlir::hivm::l1prefetch {
 
-enum class AccessSchedule { Persistent, Nested, Flat, Jagged, Program };
+enum class AccessSchedule {
+  Persistent,
+  Nested,
+  Flat,
+  Jagged,
+  Program,
+  ProgramLoop
+};
 
 // Analysis derives these operands and proves their meaning. AcceptedFacts
 // records only those proved roles; consumers decode them on the digest-verified
@@ -23,7 +30,8 @@ struct AccessRoles {
 // extents only when the access bounds themselves prove every tile is full;
 // observed launch shapes must not become a new runtime divisibility premise.
 enum class NestedTileMode { Partial, Full };
-inline NestedTileMode nestedTileMode(const AccessRoles &roles, MemRefType tile) {
+inline NestedTileMode nestedTileMode(const AccessRoles &roles,
+                                     MemRefType tile) {
   auto rows = integer(roles.rows), cols = integer(roles.cols);
   return rows && cols && *rows > 0 && *cols > 0 &&
                  *rows % tile.getDimSize(0) == 0 &&
@@ -39,8 +47,8 @@ inline Value roleValue(Value value) {
 }
 
 inline memref::ReinterpretCastOp accessView(Value value) {
-  if (auto slice = value.getDefiningOp<memref::SubViewOp>())
-    value = slice.getSource();
+  if (value.getDefiningOp<memref::SubViewOp>())
+    value = storageViewSource(value);
   return value.getDefiningOp<memref::ReinterpretCastOp>();
 }
 
@@ -97,21 +105,37 @@ deriveAccessRoles(func::FuncOp func, KernelLayout &layout,
   llvm::sort(roles.inputs, [](BlockArgument a, BlockArgument b) {
     return a.getArgNumber() < b.getArgNumber();
   });
-  if (schedule == AccessSchedule::Program) {
+  if (schedule == AccessSchedule::Program ||
+      schedule == AccessSchedule::ProgramLoop) {
     for (BlockArgument input : roles.inputs) {
-      auto view = *llvm::find_if(inputViews, [&](auto v) {
-        return v.getSource() == input;
-      });
+      auto view = *llvm::find_if(
+          inputViews, [&](auto v) { return v.getSource() == input; });
       auto strides = view.getMixedStrides();
-      if (strides.size() != 2)
+      if (tile.getRank() == 1 && strides.size() == 1 &&
+          getConstantIntValue(strides.front()) == 1) {
+        // One row has no inter-row stride; the physical transfer row is D.
+        roles.inputStrides.push_back(IntegerAttr::get(
+            IndexType::get(func.getContext()), tile.getDimSize(0)));
+        continue;
+      }
+      if (strides.size() < 2 || getConstantIntValue(strides.back()) != 1)
         return "unmodelled_access_dependency";
-      OpFoldResult stride = strides.front();
+      // Only the final two dimensions enter the DMA descriptor. Leading
+      // strides remain exact original memref facts and are applied by scalar
+      // slice iteration within the original live rectangle, not by the DMA.
+      OpFoldResult stride = strides[strides.size() - 2];
       if (auto value = dyn_cast<Value>(stride)) {
         value = roleValue(value);
         if (!scalarRole(value, layout))
           return "unmodelled_access_dependency";
         stride = value;
       }
+      // The external Program-loop scalar role is i32 in both Python and C
+      // launchers. Reject an unrepresentable literal before rewriting IR.
+      if (schedule == AccessSchedule::ProgramLoop)
+        if (auto literal = getConstantIntValue(stride);
+            literal && (*literal <= 0 || *literal > INT32_MAX))
+          return "program_loop_stride_outside_launch_i32";
       roles.inputStrides.push_back(stride);
     }
     return "";
@@ -165,8 +189,7 @@ deriveAccessRoles(func::FuncOp func, KernelLayout &layout,
       roles.rows = bound;
     }
     roles.cols = inner.getUpperBound();
-    if (!scalarRole(roles.rows, layout) ||
-        !scalarRole(roles.cols, layout))
+    if (!scalarRole(roles.rows, layout) || !scalarRole(roles.cols, layout))
       return "nested_unproved_shape_bounds";
     return "";
   }

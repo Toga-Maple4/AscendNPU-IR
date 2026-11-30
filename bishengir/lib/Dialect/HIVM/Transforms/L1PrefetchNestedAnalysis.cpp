@@ -118,15 +118,15 @@ std::string analyzeFlatInputs(
   for (auto store : stores) {
     auto out = store.getDest().getDefiningOp<memref::SubViewOp>();
     auto slice = store.getSource().getDefiningOp<tensor::ExtractSliceOp>();
-    if (!matchesView(out) || !slice ||
-        slice.getSizes().size() != 1 || slice.getSizes().front() != size ||
+    if (!matchesView(out) || !slice || slice.getSizes().size() != 1 ||
+        slice.getSizes().front() != size ||
         slice.getStaticOffsets() != ArrayRef<int64_t>{0} ||
         slice.getStaticStrides() != ArrayRef<int64_t>{1} ||
         slice->getParentOp() != func || store->getParentOp() != func)
       return "flat_unproved_store_partition";
     outputSlices.insert(slice);
-    Value pointer = out.getSource()
-                        .getDefiningOp<memref::ReinterpretCastOp>().getSource();
+    Value pointer =
+        out.getSource().getDefiningOp<memref::ReinterpretCastOp>().getSource();
     if (llvm::is_contained(pointers, pointer))
       return "flat_unproved_disjoint_pointers";
     pointers.push_back(pointer);
@@ -179,10 +179,12 @@ std::string analyzeFlatInputs(
         !hasUnobservablePadding(tensor, slices, stores, func))
       return "flat_observable_or_unproved_padding";
   }
-  if (!hasStagingEffects(func, inventory, ifs))
-    return "unmodelled_memory_dependency";
+  if (auto reason = stagingEffectsFailure(func, layout, inventory, ifs);
+      !reason.empty())
+    return reason.str();
   OpBuilder b(func.getContext());
-  if (failed(publishAcceptedFacts(func, {AccessSchedule::Flat, roles, {}, {}, {}})))
+  if (failed(publishAcceptedFacts(
+          func, {AccessSchedule::Flat, roles, {}, {}, {}, {}})))
     return "inconsistent_accepted_facts";
   func->setAttr("l1_prefetch_ps.flat", b.getUnitAttr());
   for (auto entry : llvm::enumerate(copies)) {
@@ -193,7 +195,8 @@ std::string analyzeFlatInputs(
     b.setInsertionPointAfter(alloc.getDefiningOp());
     auto mark = b.create<annotation::MarkOp>(func.getLoc(), alloc);
     auto source = copy.getSource().getDefiningOp<memref::SubViewOp>();
-    auto pointer = source.getSource().getDefiningOp<memref::ReinterpretCastOp>()
+    auto pointer = source.getSource()
+                       .getDefiningOp<memref::ReinterpretCastOp>()
                        .getSource();
     unsigned id = llvm::find(roles.inputs, pointer) - roles.inputs.begin();
     mark->setAttr("program_split.selected_input", b.getI32IntegerAttr(id));
@@ -216,8 +219,8 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
   auto &stores = inventory.stores;
   auto &slices = inventory.slices;
   unsigned inputs = copies.size();
-  if (inventory.hasUnsupportedOperation() || !inputs ||
-      loops.size() != 2 || ifs.size() != inputs || allocs.size() != inputs ||
+  if (inventory.hasUnsupportedOperation() || !inputs || loops.size() != 2 ||
+      ifs.size() != inputs || allocs.size() != inputs ||
       views.size() != 2 * inputs + 1 || bases.size() != inputs + 1 ||
       tensors.size() != inputs || stores.size() != 1 || slices.size() != 1)
     return "nested_unsupported_memory_or_control_flow";
@@ -225,9 +228,7 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
     return "nested_unsupported_kernel_arguments";
   auto tile = allocs.front().getType();
   if (tile.getRank() != 2 || !tile.hasStaticShape() ||
-      llvm::any_of(allocs, [&](auto alloc) {
-        return alloc.getType() != tile;
-      }))
+      llvm::any_of(allocs, [&](auto alloc) { return alloc.getType() != tile; }))
     return "nested_unsupported_selected_tile";
   int64_t bm = tile.getDimSize(0), bn = tile.getDimSize(1);
   auto outer = loops[0], inner = loops[1];
@@ -240,9 +241,9 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
       !isInt(inner.getStep(), bn))
     return "nested_unsupported_loop";
   AccessRoles accessRoles;
-  auto roleError = deriveAccessRoles(func, layout, AccessSchedule::Nested, copies,
-                                     stores.front(), outer, inner, {}, tile,
-                                     accessRoles);
+  auto roleError =
+      deriveAccessRoles(func, layout, AccessSchedule::Nested, copies,
+                        stores.front(), outer, inner, {}, tile, accessRoles);
   if (!roleError.empty())
     return roleError;
   auto orderedInputs = accessRoles.inputs;
@@ -268,8 +269,9 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
   bool staticColumns = staticCols.has_value();
   // The shared derivation proves the ceiling-division relation, including a
   // folded constant upper bound. Launch premises guard dynamic i32 overflow.
-  if ((staticRows && (*staticRows <= 0 ||
-                      *staticRows > std::numeric_limits<int32_t>::max() - bm)) ||
+  if ((staticRows &&
+       (*staticRows <= 0 ||
+        *staticRows > std::numeric_limits<int32_t>::max() - bm)) ||
       (staticCols && (*staticCols <= 0 ||
                       *staticCols > std::numeric_limits<int32_t>::max() - bn)))
     return "nested_unproved_shape_bounds";
@@ -278,16 +280,19 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
   auto slice = slices.front();
   if (!out || stores.front().getSource() != slice.getResult() ||
       !zeroOffsetsUnitStrides(out) ||
-      llvm::any_of(slice.getStaticOffsets(), [](int64_t n) { return n != 0; }) ||
-      llvm::any_of(slice.getStaticStrides(), [](int64_t n) { return n != 1; }) ||
+      llvm::any_of(slice.getStaticOffsets(),
+                   [](int64_t n) { return n != 0; }) ||
+      llvm::any_of(slice.getStaticStrides(),
+                   [](int64_t n) { return n != 1; }) ||
       !slice.getOffsets().empty() || !slice.getStrides().empty())
     return "nested_unproved_mask";
   SmallVector<memref::AllocOp> ordered(inputs);
   for (auto copy : copies) {
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-    auto input = src ? src.getSource().getDefiningOp<memref::ReinterpretCastOp>()
-                     : memref::ReinterpretCastOp();
+    auto input =
+        src ? src.getSource().getDefiningOp<memref::ReinterpretCastOp>()
+            : memref::ReinterpretCastOp();
     auto alloc = dst ? dst.getSource().getDefiningOp<memref::AllocOp>()
                      : memref::AllocOp();
     if (!src || !dst || !input || !alloc || alloc.getType() != tile ||
@@ -306,7 +311,8 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
       return "nested_unproved_selected_input";
     ordered[id] = alloc;
     auto inputView = src.getSource().getDefiningOp<memref::ReinterpretCastOp>();
-    auto outputView = out.getSource().getDefiningOp<memref::ReinterpretCastOp>();
+    auto outputView =
+        out.getSource().getDefiningOp<memref::ReinterpretCastOp>();
     if (!inputView || !outputView || inputView.getOffsets().size() != 1)
       return "nested_unproved_store_partition";
     Value offset = inputView.getOffsets().front();
@@ -362,8 +368,10 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
     }
     auto mask = padding ? padding.getCondition().getDefiningOp<arith::OrIOp>()
                         : arith::OrIOp();
-    auto rc = mask ? mask.getLhs().getDefiningOp<arith::CmpIOp>() : arith::CmpIOp();
-    auto cc = mask ? mask.getRhs().getDefiningOp<arith::CmpIOp>() : arith::CmpIOp();
+    auto rc =
+        mask ? mask.getLhs().getDefiningOp<arith::CmpIOp>() : arith::CmpIOp();
+    auto cc =
+        mask ? mask.getRhs().getDefiningOp<arith::CmpIOp>() : arith::CmpIOp();
     if (!tensor || !padding || !rc || !cc || padding.getNumResults() ||
         !padding.getElseRegion().empty() ||
         rc.getPredicate() != arith::CmpIPredicate::slt ||
@@ -395,10 +403,12 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
   });
   if (extraWrite)
     return "nested_unproved_selected_input";
-  if (!hasStagingEffects(func, inventory, ifs))
-    return "unmodelled_memory_dependency";
+  if (auto reason = stagingEffectsFailure(func, layout, inventory, ifs);
+      !reason.empty())
+    return reason.str();
   OpBuilder builder(func.getContext());
-  if (failed(publishAcceptedFacts(func, {AccessSchedule::Nested, accessRoles, {}, {}, {}})))
+  if (failed(publishAcceptedFacts(
+          func, {AccessSchedule::Nested, accessRoles, {}, {}, {}, {}})))
     return "inconsistent_accepted_facts";
   outer->setAttr("l1_prefetch_ps.outer", builder.getUnitAttr());
   inner->setAttr("l1_prefetch_ps.inner", builder.getUnitAttr());
@@ -412,26 +422,30 @@ std::string analyzeNestedInputs(func::FuncOp func, KernelLayout &layout,
   for (unsigned id = 0; id < inputs; ++id) {
     builder.setInsertionPointAfter(ordered[id]);
     auto mark = builder.create<annotation::MarkOp>(ordered[id].getLoc(),
-                                                  ordered[id].getResult());
-    mark->setAttr("program_split.selected_input", builder.getI32IntegerAttr(id));
+                                                   ordered[id].getResult());
+    mark->setAttr("program_split.selected_input",
+                  builder.getI32IntegerAttr(id));
   }
   return "";
 }
 } // namespace
 
 std::string mlir::hivm::analyzeNestedTileCandidate(func::FuncOp func,
-                                                 KernelLayout &layout,
-                                                 EffectInventory &inventory) {
+                                                   KernelLayout &layout,
+                                                   EffectInventory &inventory) {
+  // A whole logical program may own one uniform row loop. Carry its complete
+  // loop state and completion stores; resident concatenation is deliberately
+  // not used for this schedule.
+  if (auto loop = programPayloadLoop(func, inventory))
+    return analyzeProgramInputs(func, layout, inventory, loop);
   if (inventory.loops.empty())
-    if (llvm::any_of(inventory.allocs, [](auto alloc) {
-          return alloc.getType().getRank() == 2;
-        }))
+    if (llvm::any_of(inventory.allocs,
+                     [](auto alloc) { return alloc.getType().getRank() >= 2; }))
       return analyzeProgramInputs(func, layout, inventory);
   if (inventory.loops.empty())
-    return analyzeFlatInputs(func, layout, inventory.ifs, inventory.copies,
-                             inventory.allocs, inventory.views, inventory.bases,
-                             inventory.tensors, inventory.stores,
-                             inventory.slices,
-                             inventory.hasUnsupportedOperation(), inventory);
+    return analyzeFlatInputs(
+        func, layout, inventory.ifs, inventory.copies, inventory.allocs,
+        inventory.views, inventory.bases, inventory.tensors, inventory.stores,
+        inventory.slices, inventory.hasUnsupportedOperation(), inventory);
   return analyzeNestedInputs(func, layout, inventory);
 }

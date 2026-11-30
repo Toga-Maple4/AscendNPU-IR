@@ -61,6 +61,13 @@ struct ValueComparator {
 
 namespace hivm {
 
+// Types exported by the bounded GM->L1 and ND L1->UB DMA ABIs. Transport is
+// bit-preserving; arithmetic support is independent of this storage capability.
+inline bool isGroupedL1DMAElementType(Type type) {
+  return type.isF16() || type.isBF16() || type.isF32() || type.isInteger(8) ||
+         type.isInteger(16) || type.isInteger(32) || type.isInteger(64);
+}
+
 bool shouldEnableChannelSplit(Type dstType);
 bool shouldEnableChannelMerge(Type dstType);
 

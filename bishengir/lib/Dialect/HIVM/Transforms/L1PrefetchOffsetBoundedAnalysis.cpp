@@ -1,4 +1,5 @@
-//===- L1PrefetchOffsetBoundedAnalysis.cpp - Jagged copy proof ----------------===//
+//===- L1PrefetchOffsetBoundedAnalysis.cpp - Jagged copy proof
+//----------------===//
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #include "L1PrefetchFacts.h"
@@ -68,12 +69,22 @@ bool viewOf(memref::ReinterpretCastOp view, Value base, MemRefType tile,
 // the original kernel's input precondition; no host read of device metadata is
 // added. Every side effect and loop recurrence is checked before attaching any
 // marker.
-std::string mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func,
-                                                   KernelLayout &layout,
-                                                   EffectInventory &inventory) {
+std::string
+mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func, KernelLayout &layout,
+                                       EffectInventory &inventory,
+                                       const LoadedLoopDomain &domain) {
   auto &loops = inventory.loops;
   auto &ifs = inventory.ifs;
-  auto &metadataLoads = inventory.metadataLoads;
+  // Dispatch found exactly one function-level loaded-bound work domain. Keep
+  // its association with the outer loop; distinct endpoints and parentage are
+  // loop-domain obligations, not incidental failures of the adjacency matcher.
+  if (domain.kind != LoadedLoopDomain::Kind::Unique || !domain.outer ||
+      !llvm::is_contained(loops, domain.outer) ||
+      domain.outer->getParentOp() != func || !domain.begin || !domain.end ||
+      domain.begin == domain.end || domain.begin->getParentOp() != func ||
+      domain.end->getParentOp() != func)
+    return "jagged_unproved_loop_domain";
+  SmallVector<memref::LoadOp> metadataLoads{domain.begin, domain.end};
   auto &copies = inventory.copies;
   auto &allocs = inventory.allocs;
   auto &tensors = inventory.tensors;
@@ -82,13 +93,11 @@ std::string mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func,
   auto &fills = inventory.fills;
   bool unsupported = inventory.hasUnsupportedOperation();
   if (unsupported || loops.size() != 2 || ifs.size() != 1 ||
-      metadataLoads.size() != 2 || copies.size() != 1 || allocs.size() != 1 ||
-      tensors.size() != 1 || stores.size() != 1 || slices.size() != 1 ||
-      fills.size() != 1)
+      copies.size() != 1 || allocs.size() != 1 || tensors.size() != 1 ||
+      stores.size() != 1 || slices.size() != 1 || fills.size() != 1)
     return "jagged_unsupported_memory_or_control_flow";
-  auto outer = loops[0], inner = loops[1];
-  if (inner->getParentOp() == func)
-    std::swap(outer, inner);
+  auto outer = domain.outer;
+  auto inner = loops[0] == outer ? loops[1] : loops[0];
   auto tile = cast<MemRefType>(allocs[0].getType());
   if (!validTile(tile, 1))
     return "jagged_unsupported_selected_tile";
@@ -106,7 +115,7 @@ std::string mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func,
   if (!cast<MemRefType>(roles.offsets.getType()).getElementType().isInteger(64))
     return "jagged_unsupported_pointer_type";
   int64_t bm = tile.getDimSize(0), bn = tile.getDimSize(1);
-  Value begin = metadataLoads[0], end = metadataLoads[1],
+  Value begin = domain.begin->getResult(0), end = domain.end->getResult(0),
         pid = layout.programId();
   auto next =
       metadataLoads[1].getMemRef().getDefiningOp<memref::ReinterpretCastOp>();
@@ -115,17 +124,13 @@ std::string mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func,
                       : arith::IndexCastOp();
   if (!metadata(metadataLoads[0], roles.offsets, pid) || !nextCast ||
       !increment(nextCast.getIn(), pid, 1) ||
-      !metadata(metadataLoads[1], roles.offsets, nextCast.getIn()) ||
-      metadataLoads[0]->getParentOp() != func ||
-      metadataLoads[1]->getParentOp() != func)
+      !metadata(metadataLoads[1], roles.offsets, nextCast.getIn()))
     return "jagged_unproved_offsets";
-  if (outer->getParentOp() != func || inner->getParentOp() != outer ||
-      outer.getNumRegionIterArgs() != 1 || inner.getNumRegionIterArgs() != 2 ||
-      !outer->use_empty() || !inner->use_empty() ||
-      outer.getLowerBound() != begin || outer.getUpperBound() != end ||
-      !isInt(outer.getStep(), bm) || !isInt(outer.getInitArgs()[0], 0) ||
-      !isInt(inner.getLowerBound(), 0) || !isInt(inner.getStep(), bn) ||
-      !isInt(inner.getInitArgs()[0], 0))
+  if (inner->getParentOp() != outer || outer.getNumRegionIterArgs() != 1 ||
+      inner.getNumRegionIterArgs() != 2 || !outer->use_empty() ||
+      !inner->use_empty() || !isInt(outer.getStep(), bm) ||
+      !isInt(outer.getInitArgs()[0], 0) || !isInt(inner.getLowerBound(), 0) ||
+      !isInt(inner.getStep(), bn) || !isInt(inner.getInitArgs()[0], 0))
     return "jagged_unproved_loop";
   Value row = outer.getRegionIterArgs()[0], col = inner.getRegionIterArgs()[0];
   Value blockOffset = inner.getRegionIterArgs()[1];
@@ -230,10 +235,13 @@ std::string mlir::hivm::analyzeJaggedTileCandidate(func::FuncOp func,
   // effects.
   if (!src->hasOneUse() || !dst->hasOneUse() || !out->hasOneUse())
     return "jagged_unproved_copy_rectangle";
-  if (!hasStagingEffects(func, inventory, ifs, metadataLoads))
-    return "unmodelled_memory_dependency";
+  if (auto reason =
+          stagingEffectsFailure(func, layout, inventory, ifs, metadataLoads);
+      !reason.empty())
+    return reason.str();
   OpBuilder b(func.getContext());
-  if (failed(publishAcceptedFacts(func, {AccessSchedule::Jagged, roles, {}, {}, {}})))
+  if (failed(publishAcceptedFacts(func,
+                                  {AccessSchedule::Jagged, roles, {}, {}, {}})))
     return "inconsistent_accepted_facts";
   func->setAttr("l1_prefetch_ps.jagged", b.getUnitAttr());
   bound->setAttr("l1_prefetch_ps.rows", b.getUnitAttr());

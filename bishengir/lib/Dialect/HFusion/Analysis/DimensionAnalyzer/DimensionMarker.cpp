@@ -120,6 +120,48 @@ bool DimensionAnalyzer::processOperation(Operation *op, Value current) {
       })
       .Case<hfusion::StrideStoreOp>(
           [&](auto strideStoreOp) { processStrideStoreOp(strideStoreOp); })
+      .Case<hivm::LoadOp>([&](hivm::LoadOp load) {
+        if (!options.registerBased) {
+          success = false;
+          return;
+        }
+        // A load preserves axis correspondence, but padding can make its
+        // destination wider. Join extents only when static sizes or the same
+        // SSA size prove equality; otherwise keep both descriptor ranks intact.
+        auto size = [](Value value,
+                       int64_t dim) -> std::optional<OpFoldResult> {
+          auto type = cast<ShapedType>(value.getType());
+          if (!type.isDynamicDim(dim))
+            return IntegerAttr::get(IndexType::get(value.getContext()),
+                                    type.getDimSize(dim));
+          auto view = dyn_cast_or_null<OffsetSizeAndStrideOpInterface>(
+              value.getDefiningOp());
+          if (!view || view.getMixedSizes().size() !=
+                           static_cast<size_t>(type.getRank()))
+            return std::nullopt;
+          return view.getMixedSizes()[dim];
+        };
+        auto srcType = cast<ShapedType>(load.getSrc().getType());
+        bool equal = !load.getMayImplicitTransposeWithLastAxis();
+        for (int64_t dim = 0; dim < srcType.getRank(); ++dim) {
+          auto srcSize = size(load.getSrc(), dim);
+          auto dstSize = size(load.getDst(), dim);
+          equal &= srcSize && dstSize &&
+                   isEqualConstantIntOrValue(*srcSize, *dstSize);
+        }
+        if (equal) {
+          processParallelOp(load, current);
+          return;
+        }
+        SmallVector<Value> values{load.getSrc(), load.getDst()};
+        llvm::append_range(values, load->getResults());
+        createDummyRefIfNotExist(values);
+        for (Value value : values) {
+          auto dims = getValueDimIndices(value);
+          for (size_t dim = 1; dim < dims.size(); ++dim)
+            disconnect(dims[dim - 1], dims[dim]);
+        }
+      })
       .Default([&](Operation *op) {
         // TODO: remove hivm op here, add process of CopyLikeInterface
         bool isParallelRegbased =

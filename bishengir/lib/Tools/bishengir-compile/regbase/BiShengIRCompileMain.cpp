@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "bishengir/Dialect/HFusion/Transforms/Passes.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/Transforms/L1PrefetchInterface.h"
 #include "bishengir/Dialect/HIVM/Transforms/Passes.h"
@@ -515,10 +516,22 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
       candidateReason = "unsupported_target";
     } else {
       candidateModule = OwningOpRef<ModuleOp>(mod.clone());
+      // The pristine ordinary module is unchanged. Resolve frontend intrinsic
+      // calls on the candidate using ordinary lowering's existing conversion,
+      // so semantic analysis reads operation interfaces rather than treating
+      // an opaque call spelling as either pure or forbidden by name.
+      if (failed(hfusion::adaptTritonKernelCalls(*candidateModule,
+                                                 /*preserveUnrelatedIR=*/true)))
+        return failure();
+      // Existing numerical policy may inspect the original input-copy graph.
+      // Keep that decision when staging later replaces those copies.
+      hfusion::markCumulativeNumericalRequirements(*candidateModule);
       if (failed(runPipeline(
               *candidateModule,
-              [](mlir::PassManager &pm) {
-                pm.addPass(hivm::createL1PrefetchAnalyzePass());
+              [&](mlir::PassManager &pm) {
+                pm.addPass(hivm::createL1PrefetchAnalyzePass(
+                    config.getEnableTritonKernelCompile() &&
+                    config.getEnableAutoBlockifyLoop()));
               },
               config, "L1-semantic-analysis")))
         return failure();

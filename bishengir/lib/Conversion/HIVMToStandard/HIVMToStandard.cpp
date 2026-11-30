@@ -513,11 +513,25 @@ class L12UBOpToLibraryCallPattern : public OpRewritePattern<hivm::L12UBOp> {
 
   LogicalResult matchAndRewrite(hivm::L12UBOp op,
                                 PatternRewriter &rewriter) const final {
-    // TODO: merge this with L12UBOpToLibraryCallPattern
-    replaceWithLibCall(rewriter, op,
-                       cast<OpWithLibraryFunction>(op.getOperation())
-                           .getOpLibraryCallName(/*isOpsAligned=*/std::nullopt),
-                       op->getOperands(), {});
+    auto library = cast<OpWithLibraryFunction>(op.getOperation());
+    int64_t rank = cast<MemRefType>(op.getSrc().getType()).getRank();
+    int64_t maxRank = library.getOpLibraryMaxRank().value();
+    auto name = library.getOpLibraryCallName(/*isOpsAligned=*/std::nullopt);
+    // Rank-mismatched 4D NZ->2D ND is a distinct existing conversion ABI.
+    if (rank <= maxRank ||
+        rank != cast<MemRefType>(op.getDst().getType()).getRank()) {
+      replaceWithLibCall(rewriter, op, name, op->getOperands(), {});
+      return success();
+    }
+    // Keep one transfer visible through memory planning and synchronization;
+    // only at library lowering iterate leading dimensions with their original
+    // descriptor strides, reusing the same two-dimensional transfer ABI.
+    auto slices = reduceMemrefsToNestedFor(
+        rewriter, op.getLoc(), op->getOperands(), 0, rank - maxRank);
+    rewriter.setInsertionPointAfter(slices.back().getDefiningOp());
+    createLibCall(rewriter, op, op->getParentOfType<ModuleOp>(), name, slices,
+                  {});
+    rewriter.eraseOp(op);
     return success();
   }
 };

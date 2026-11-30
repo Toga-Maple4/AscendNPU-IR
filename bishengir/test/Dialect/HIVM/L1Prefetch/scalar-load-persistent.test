@@ -1,0 +1,1 @@
+# RUN: python3 %S/Inputs/check_scalar_schedule.py persistent %S/l1-prefetch-analyze.mlir bishengir-opt bishengir-compile %t

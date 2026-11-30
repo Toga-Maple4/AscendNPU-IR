@@ -342,8 +342,9 @@ LogicalResult LoadOp::verify() {
 static llvm::SmallVector<int64_t> getL12UBBlockSizes(mlir::Value oper) {
   llvm::SmallVector<int64_t> blockSizes;
   auto elementType = getElementTypeOrSelf(oper.getType());
-  size_t kBlockSize = utils::INTR_BYTES_PER_BLOCK /
-                      (elementType.getIntOrFloatBitWidth() / utils::kBitsToByte);
+  size_t kBlockSize =
+      utils::INTR_BYTES_PER_BLOCK /
+      (elementType.getIntOrFloatBitWidth() / utils::kBitsToByte);
   blockSizes.push_back(utils::FRACTAL_BLOCK_NUM);
   blockSizes.push_back(static_cast<int64_t>(kBlockSize));
   return blockSizes;
@@ -355,12 +356,13 @@ llvm::SmallDenseMap<Value, DataLayoutAttr> L12UBOp::getOperandsTargetLayout() {
   auto dst = getDst();
   auto ndLayout =
       DataLayoutAttr::get(getContext(), DataLayout::ND, nullptr, nullptr);
-  // 2-D L1 -> 2-D UB: ND->ND copy (copy_cbuf_to_ubuf / align path). Do not
-  // propagate nZ backward -- that would force nd2nz on the GM->L1 feeder.
+  // Equal-rank L1 -> UB descriptors use ND->ND copy. Leading dimensions
+  // become loops only at library lowering. Do not propagate nZ backward:
+  // that would change the GM->L1 feeder's physical layout.
   if (isa<MemRefType>(src.getType()) && isa<MemRefType>(dst.getType())) {
     auto srcRank = cast<MemRefType>(src.getType()).getRank();
     auto dstRank = cast<MemRefType>(dst.getType()).getRank();
-    if (srcRank == 2 && dstRank == 2) {
+    if (srcRank >= 2 && srcRank == dstRank) {
       valLayoutMap[src] = ndLayout;
       valLayoutMap[dst] = ndLayout;
       return valLayoutMap;

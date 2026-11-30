@@ -24,8 +24,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -95,8 +95,7 @@ struct TritonPrintToHFusionPrintPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(printFuncName)) {
@@ -146,8 +145,7 @@ struct TritonAssertToHFusionAssertPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(assertFuncName)) {
@@ -203,8 +201,7 @@ struct TritonGatherToHFusionGatherPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -239,7 +236,8 @@ struct TritonGatherToHFusionGatherPattern
 
 // SUFFIX SPLIT for reverse extraction in triton_cum{sum,prod,max,min} pattern.
 //   _membase (strict):     FailureOr<bool> via getArithConstantOpValue<bool>
-//                          + emitError on parse failure (preserves master behavior).
+//                          + emitError on parse failure (preserves master
+//                          behavior).
 //   _regbase (permissive): dyn_cast default false, no diagnostic
 //                          (preserves A5 behavior).
 static FailureOr<bool> getReverseValue_membase(func::CallOp callOp) {
@@ -254,8 +252,7 @@ static FailureOr<bool> getReverseValue_membase(func::CallOp callOp) {
 static bool getReverseValue_regbase(func::CallOp callOp) {
   Value reverseAttr = callOp.getOperand(2);
   bool reverse{false};
-  if (auto constOp =
-          dyn_cast<arith::ConstantOp>(reverseAttr.getDefiningOp())) {
+  if (auto constOp = dyn_cast<arith::ConstantOp>(reverseAttr.getDefiningOp())) {
     if (auto boolAttr = dyn_cast<BoolAttr>(constOp.getValue()))
       reverse = boolAttr.getValue();
   }
@@ -277,11 +274,11 @@ struct TritonCumToHFusionCumPattern : public OpRewritePattern<func::CallOp> {
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
 
-    auto isRegBasedArch = hacc::utils::isRegBasedArch(callOp->getParentOfType<ModuleOp>());
+    auto isRegBasedArch =
+        hacc::utils::isRegBasedArch(callOp->getParentOfType<ModuleOp>());
 
     auto funcName = funcOp.getSymName();
     mlir::hfusion::CumOpType cumOpType = mlir::hfusion::CumOpType::UNDEFINED;
@@ -316,8 +313,8 @@ struct TritonCumToHFusionCumPattern : public OpRewritePattern<func::CallOp> {
     // (MaxNum/MinNum). Default to propagation when the operand is absent.
     bool propagateNan{true};
     if (isRegBasedArch && callOp.getNumOperands() > 3) {
-      if (auto constOp =
-              dyn_cast<arith::ConstantOp>(callOp.getOperand(3).getDefiningOp())) {
+      if (auto constOp = dyn_cast<arith::ConstantOp>(
+              callOp.getOperand(3).getDefiningOp())) {
         if (auto boolAttr = dyn_cast<BoolAttr>(constOp.getValue())) {
           propagateNan = boolAttr.getValue();
         }
@@ -373,8 +370,7 @@ struct TritonIndirectLoadToHFusionIndirectLoadPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -495,8 +491,8 @@ struct TritonStrideLoadToHFusionStrideLoadPattern
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(strideLoadFuncName)) {
       return rewriter.notifyMatchFailure(
-          callOp, funcName + " does not starts with the prefix " +
-                      strideLoadFuncName);
+          callOp,
+          funcName + " does not starts with the prefix " + strideLoadFuncName);
     }
 
     if (callOp.getNumResults() != 1)
@@ -562,8 +558,8 @@ struct TritonStrideStoreToHFusionStrideStorePattern
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(strideStoreFuncName)) {
       return rewriter.notifyMatchFailure(
-          callOp, funcName + " does not starts with the prefix " +
-                      strideStoreFuncName);
+          callOp,
+          funcName + " does not starts with the prefix " + strideStoreFuncName);
     }
 
     if (callOp.getNumResults() != 0)
@@ -625,8 +621,7 @@ struct TritonGatherTToHFusionGatherTPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -731,8 +726,7 @@ struct TritonIndexPutToHFusionIndexPutPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -841,8 +835,7 @@ struct TritonSortToHFusionSortPattern : public OpRewritePattern<func::CallOp> {
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(sortFuncName)) {
@@ -890,8 +883,7 @@ struct TritonScatterTOpToHFusionScatterTOpPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -996,8 +988,7 @@ struct TritonEmbeddingGatherToHFusionEmbeddingGatherPattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -1072,8 +1063,7 @@ struct TritonIndirectStoreToHFusionIndirectStorePattern
     auto funcOp =
         mlir::utils::getCalledFunction<func::FuncOp, func::CallOp>(callOp);
     if (!funcOp) {
-      return rewriter.notifyMatchFailure(
-          callOp, "Called funcOp is null");
+      return rewriter.notifyMatchFailure(callOp, "Called funcOp is null");
     }
     auto funcName = funcOp.getSymName();
     if (!funcName.starts_with(gatherFuncName)) {
@@ -1138,10 +1128,10 @@ struct TritonIndirectStoreToHFusionIndirectStorePattern
   }
 };
 
-static constexpr StringLiteral kGMAddrArgIndicesAttrName = "gm_addr_args_indices";
+static constexpr StringLiteral kGMAddrArgIndicesAttrName =
+    "gm_addr_args_indices";
 
-template <typename CustomOpT>
-void setCustomOpBuiltinGMArgAttrs(Operation *op) {
+template <typename CustomOpT> void setCustomOpBuiltinGMArgAttrs(Operation *op) {
   if (!isa<CustomOpT>(op))
     return;
 
@@ -1163,34 +1153,50 @@ void setCustomOpBuiltinGMArgAttrs(Operation *op) {
 
 } // end anonymous namespace
 
-void AdaptTritonKernelPass::runOnOperation() {
-  MLIRContext *context = &getContext();
-  RewritePatternSet patterns(context);
-  ModuleOp module = getOperation();
+LogicalResult mlir::hfusion::adaptTritonKernelCalls(ModuleOp module,
+                                                    bool preserveUnrelatedIR) {
+  module.getContext()
+      ->loadDialect<hacc::HACCDialect, hfusion::HFusionDialect,
+                    bufferization::BufferizationDialect>();
+  RewritePatternSet patterns(module.getContext());
 
   if (hacc::utils::isRegBasedArch(module)) {
-    patterns
-        .add<TritonPrintToHFusionPrintPattern, TritonAssertToHFusionAssertPattern,
-            TritonGatherToHFusionGatherPattern, TritonCumToHFusionCumPattern,
-            TritonBindSubBlockAttrToHFusionPattern,
-            TritonEmbeddingGatherToHFusionEmbeddingGatherPattern,
-            TritonIndirectLoadToHFusionIndirectLoadPattern,
-            TritonStrideLoadToHFusionStrideLoadPattern,
-            TritonStrideStoreToHFusionStrideStorePattern,
-            TritonIndirectStoreToHFusionIndirectStorePattern,
-            TritonGatherTToHFusionGatherTPattern,
-            TritonIndexPutToHFusionIndexPutPattern,
-            TritonFlipToHFusionFlipPattern, TritonSortToHFusionSortPattern,
-            TritonScatterTOpToHFusionScatterTOpPattern>(patterns.getContext());
+    patterns.add<
+        TritonPrintToHFusionPrintPattern, TritonAssertToHFusionAssertPattern,
+        TritonGatherToHFusionGatherPattern, TritonCumToHFusionCumPattern,
+        TritonBindSubBlockAttrToHFusionPattern,
+        TritonEmbeddingGatherToHFusionEmbeddingGatherPattern,
+        TritonIndirectLoadToHFusionIndirectLoadPattern,
+        TritonStrideLoadToHFusionStrideLoadPattern,
+        TritonStrideStoreToHFusionStrideStorePattern,
+        TritonIndirectStoreToHFusionIndirectStorePattern,
+        TritonGatherTToHFusionGatherTPattern,
+        TritonIndexPutToHFusionIndexPutPattern, TritonFlipToHFusionFlipPattern,
+        TritonSortToHFusionSortPattern,
+        TritonScatterTOpToHFusionScatterTOpPattern>(patterns.getContext());
   } else {
-    patterns
-        .add<TritonPrintToHFusionPrintPattern, TritonAssertToHFusionAssertPattern,
-            TritonGatherToHFusionGatherPattern, TritonCumToHFusionCumPattern,
-            TritonBindSubBlockAttrToHFusionPattern,
-            TritonSortToHFusionSortPattern, TritonFlipToHFusionFlipPattern>(
-            patterns.getContext());
+    patterns.add<
+        TritonPrintToHFusionPrintPattern, TritonAssertToHFusionAssertPattern,
+        TritonGatherToHFusionGatherPattern, TritonCumToHFusionCumPattern,
+        TritonBindSubBlockAttrToHFusionPattern, TritonSortToHFusionSortPattern,
+        TritonFlipToHFusionFlipPattern>(patterns.getContext());
   }
-  if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
+  if (preserveUnrelatedIR) {
+    SmallVector<Operation *> calls;
+    module.walk([&](func::CallOp call) { calls.push_back(call); });
+    GreedyRewriteConfig config;
+    config.fold = false;
+    config.cseConstants = false;
+    config.strictMode = GreedyRewriteStrictness::ExistingOps;
+    return applyOpPatternsGreedily(calls, std::move(patterns), config);
+  }
+  return applyPatternsGreedily(module, std::move(patterns));
+}
+
+void AdaptTritonKernelPass::runOnOperation() {
+  MLIRContext *context = &getContext();
+  ModuleOp module = getOperation();
+  if (failed(mlir::hfusion::adaptTritonKernelCalls(module))) {
     signalPassFailure();
     return;
   }

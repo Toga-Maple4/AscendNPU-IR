@@ -53,6 +53,15 @@ namespace mlir {
 
 namespace hfusion {
 
+// Resolve the frontend intrinsic-call representation through the same patterns
+// used by ordinary lowering, without changing kernel ABI attributes.
+LogicalResult adaptTritonKernelCalls(ModuleOp module,
+                                     bool preserveUnrelatedIR = false);
+
+// Preserve numerical implementation requirements before changing storage
+// acquisition; the ordinary generalization pass uses the same policy.
+void markCumulativeNumericalRequirements(Operation *root);
+
 constexpr llvm::StringLiteral kFillVFAttrName = "hfusion.has_fill";
 
 class OutlineFuncOptions : public HFusionOpFusionOptions {

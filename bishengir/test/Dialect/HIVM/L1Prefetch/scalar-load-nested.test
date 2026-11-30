@@ -1,0 +1,1 @@
+# RUN: python3 %S/Inputs/check_scalar_schedule.py nested %S/l1-prefetch-nested.mlir bishengir-opt bishengir-compile %t

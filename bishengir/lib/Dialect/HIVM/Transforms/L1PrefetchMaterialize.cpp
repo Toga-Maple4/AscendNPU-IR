@@ -8,6 +8,7 @@
 
 #include "L1PrefetchAnalysisUtils.h"
 #include "L1PrefetchDependencies.h"
+#include "L1PrefetchLoopDomain.h"
 #include "L1PrefetchReservation.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
@@ -23,7 +24,10 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <functional>
 #include <limits>
 
 namespace mlir {
@@ -45,6 +49,16 @@ bool isInside(Operation *ancestor, Operation *op) {
   return ancestor == op || ancestor->isAncestor(op);
 }
 
+// Regions capture SSA values without exposing them as operation operands.
+// Alias discovery and cloning must follow exactly the same dependency relation.
+SmallVector<Value> dependencyInputs(Operation *op) {
+  llvm::SetVector<Value> inputs;
+  inputs.insert(op->operand_begin(), op->operand_end());
+  if (op->getNumRegions())
+    getUsedValuesDefinedAbove(op->getRegions(), inputs);
+  return SmallVector<Value>(inputs.begin(), inputs.end());
+}
+
 FailureOr<Value> cloneDependency(Value value, Operation *vectorScope,
                                  IRMapping &mapping, OpBuilder &builder) {
   if (Value mapped = mapping.lookupOrNull(value))
@@ -54,7 +68,8 @@ FailureOr<Value> cloneDependency(Value value, Operation *vectorScope,
   Operation *def = value.getDefiningOp();
   if (!def || !isInside(vectorScope, def))
     return value;
-  for (Value operand : def->getOperands()) {
+  // Clone captures before cloning a proven conditional, retaining its regions.
+  for (Value operand : dependencyInputs(def)) {
     FailureOr<Value> cloned =
         cloneDependency(operand, vectorScope, mapping, builder);
     if (failed(cloned))
@@ -104,11 +119,19 @@ struct L1PrefetchMaterializePass
       return signalPassFailure();
     unsigned inputs = launch.getAs<DenseI32ArrayAttr>("input_args").size();
     bool independentConsumers = launch.contains("pair_stride");
+    bool programLoop = launch.contains("program_loop");
+    bool pairedDomains = programLoop && launch.contains("paired_loop_domains");
+    bool ancestorDomain = programLoop && launch.contains("ancestor_loop");
+    scf::ForOp ancestor;
+    Value ancestorLower, ancestorUpper, ancestorStep, ancestorIV;
+    SmallVector<annotation::MarkOp> ancestorMarks;
+    llvm::DenseMap<int64_t, Value> aliasSources, aliasTargets;
+    llvm::DenseMap<Value, Value> prefixAliases;
     scope::ScopeOp vectorScope;
     SmallVector<annotation::MarkOp> selectedMark(inputs);
     SmallVector<memref::AllocOp> selectedAlloc(inputs);
     SmallVector<LoadOp> selectedLoads(inputs);
-    SmallVector<memref::SubViewOp> selectedViews(inputs);
+    SmallVector<memref::SubViewOp> selectedTargets(inputs);
     SmallVector<bufferization::ToTensorOp> selectedTensor(inputs);
     SmallVector<VBrcOp> selectedFill(inputs);
     SmallVector<scf::IfOp> selectedInit(inputs);
@@ -129,6 +152,38 @@ struct L1PrefetchMaterializePass
         physicalIdOp = op;
       if (op->hasAttr(kLogicalId))
         logicalIdOp = op;
+      if (ancestorDomain) {
+        if (op->hasAttr("program_split.ancestor_loop"))
+          ancestor = dyn_cast<scf::ForOp>(op);
+        if (auto mark = dyn_cast<annotation::MarkOp>(op)) {
+          bool isAnchor = false;
+          for (auto [key, slot] :
+               llvm::zip(ArrayRef<StringRef>{"program_split.ancestor_lower",
+                                             "program_split.ancestor_upper",
+                                             "program_split.ancestor_step",
+                                             "program_split.ancestor_iv"},
+                         ArrayRef<Value *>{&ancestorLower, &ancestorUpper,
+                                           &ancestorStep, &ancestorIV})) {
+            if (mark->hasAttr(key)) {
+              invalidSelection |= bool(*slot);
+              *slot = mark.getSrc();
+              isAnchor = true;
+            }
+          }
+          for (auto [key, slots] : llvm::zip(
+                   ArrayRef<StringRef>{"program_split.ancestor_alias_source",
+                                       "program_split.ancestor_alias_target"},
+                   ArrayRef<llvm::DenseMap<int64_t, Value> *>{&aliasSources,
+                                                              &aliasTargets}))
+            if (auto id = mark->getAttrOfType<IntegerAttr>(key)) {
+              invalidSelection |= slots->count(id.getInt()) != 0;
+              (*slots)[id.getInt()] = mark.getSrc();
+              isAnchor = true;
+            }
+          if (isAnchor)
+            ancestorMarks.push_back(mark);
+        }
+      }
       if (auto mark = dyn_cast<annotation::MarkOp>(op)) {
         if (auto id = mark->getAttrOfType<IntegerAttr>(kSelectedInput)) {
           if (!id.getType().isInteger(32) || id.getInt() < 0 ||
@@ -149,6 +204,25 @@ struct L1PrefetchMaterializePass
       return signalPassFailure();
     }
 
+    if (ancestorDomain) {
+      if (!ancestor || !ancestorLower || !ancestorUpper || !ancestorStep ||
+          !ancestorIV || aliasSources.size() != aliasTargets.size() ||
+          pairedDomains ||
+          !ancestor.getInductionVar().getType().isInteger(64)) {
+        func.emitError(
+            "L1 pipeline error: ancestor domain provenance was lost");
+        return signalPassFailure();
+      }
+      for (auto [id, target] : aliasTargets) {
+        Value source = aliasSources.lookup(id);
+        if (!source || source.getType() != target.getType()) {
+          func.emitError("L1 pipeline error: ancestor address alias was lost");
+          return signalPassFailure();
+        }
+        prefixAliases[target] = source;
+      }
+    }
+
     for (unsigned id = 0; id < inputs; ++id) {
       selectedAlloc[id] =
           selectedMark[id]
@@ -159,31 +233,34 @@ struct L1PrefetchMaterializePass
             "L1 pipeline error: selected input is not an allocation");
         return signalPassFailure();
       }
+      func.walk([&](LoadOp load) {
+        if (l1prefetch::storageRoot(load.getDst()) !=
+            selectedAlloc[id].getResult())
+          return;
+        auto sub = load.getDst().getDefiningOp<memref::SubViewOp>();
+        if (sub)
+          selectedTargets[id] = sub;
+        if (selectedLoads[id]) {
+          invalidSelection = true;
+          return;
+        }
+        selectedLoads[id] = load;
+      });
+      if (invalidSelection || !selectedLoads[id]) {
+        func.emitError("program-split selected input has duplicate or "
+                       "unsupported loads");
+        return signalPassFailure();
+      }
       for (Operation *user : selectedAlloc[id].getResult().getUsers()) {
-        if (auto load = dyn_cast<LoadOp>(user)) {
-          if (load.getDst() != selectedAlloc[id] || selectedLoads[id]) {
-            func.emitError("program-split selected input has duplicate or "
-                           "unsupported loads");
-            return signalPassFailure();
-          }
-          selectedLoads[id] = load;
-        } else if (auto view = dyn_cast<memref::SubViewOp>(user)) {
-          // A static partial copy keeps its original destination rectangle.
-          // Only this zero-origin, unit-stride, single-load view is supported;
-          // other users could observe a different region or buffer lifetime.
-          auto load = view->hasOneUse()
-                          ? dyn_cast<LoadOp>(*view->getUsers().begin())
-                          : LoadOp();
-          if (selectedLoads[id] || !load || load.getDst() != view ||
-              view.getStaticOffsets() != ArrayRef<int64_t>{0, 0} ||
-              view.getStaticStrides() != ArrayRef<int64_t>{1, 1}) {
-            func.emitError(
-                "L1 pipeline error: invalid selected destination rectangle");
-            return signalPassFailure();
-          }
-          selectedViews[id] = view;
-          selectedLoads[id] = load;
-        } else if (auto toTensor = dyn_cast<bufferization::ToTensorOp>(user)) {
+        if (user == selectedLoads[id].getOperation() ||
+            (selectedTargets[id] &&
+             user == selectedTargets[id].getOperation() &&
+             llvm::all_of(selectedTargets[id]->getUsers(), [&](Operation *use) {
+               return use == selectedLoads[id].getOperation();
+             }))) {
+          continue;
+        }
+        if (auto toTensor = dyn_cast<bufferization::ToTensorOp>(user)) {
           if (selectedTensor[id]) {
             func.emitError(
                 "program-split selected input has duplicate tensor views");
@@ -230,6 +307,172 @@ struct L1PrefetchMaterializePass
 
     auto loop = selectedLoad->getParentOfType<scf::ForOp>();
     auto condition = selectedLoad->getParentOfType<scf::IfOp>();
+    Value logicalId = logicalIdOp->getResult(0);
+    Value physicalId = physicalIdOp->getResult(0);
+    Value programLower, programUpper, programStep, originalIV;
+    SmallVector<l1prefetch::ScalarInduction> inductions;
+    if (programLoop && loop) {
+      programLower = loop.getLowerBound();
+      programUpper = loop.getUpperBound();
+      programStep = loop.getStep();
+      auto invariantProof = l1prefetch::stagingDependencies(
+          func, vectorScope, ValueRange{logicalId}, loop,
+          {&vectorScope.getRegion().front(), loop.getBody()});
+      invariantProof.allowScalarConditionals();
+      // Joined prefix scalars are available invariants here. Their original
+      // slices are re-proved below before any producer cloning uses the
+      // aliases.
+      for (auto [alias, source] : prefixAliases)
+        invariantProof.reuseDominating(alias);
+      inductions = l1prefetch::scalarInductions(loop, invariantProof);
+    }
+    if (ancestorDomain) {
+      if (!loop || loop->getParentOfType<scf::ForOp>() != ancestor) {
+        func.emitError(
+            "L1 pipeline error: selected loop lost its ancestor domain");
+        return signalPassFailure();
+      }
+      OpBuilder domainBuilder(ancestor);
+      Location domainLoc = ancestor.getLoc();
+      Value counts[2];
+      for (int peer = 0; peer < 2; ++peer) {
+        IRMapping mapping;
+        Value two =
+            domainBuilder.create<arith::ConstantIntOp>(domainLoc, 2, 32);
+        Value id =
+            domainBuilder.create<arith::MulIOp>(domainLoc, physicalId, two);
+        if (peer) {
+          Value one =
+              domainBuilder.create<arith::ConstantIntOp>(domainLoc, 1, 32);
+          id = domainBuilder.create<arith::AddIOp>(domainLoc, id, one);
+        }
+        Value wideId = domainBuilder.create<arith::ExtSIOp>(
+            domainLoc, logicalId.getType(), id);
+        mapping.map(logicalId, wideId);
+        auto lo =
+            cloneDependency(ancestorLower, vectorScope, mapping, domainBuilder);
+        auto hi =
+            cloneDependency(ancestorUpper, vectorScope, mapping, domainBuilder);
+        auto st =
+            cloneDependency(ancestorStep, vectorScope, mapping, domainBuilder);
+        if (failed(lo) || failed(hi) || failed(st))
+          return signalPassFailure();
+        auto wide = [&](Value value) -> Value {
+          return domainBuilder.create<arith::ExtSIOp>(
+              domainLoc, domainBuilder.getI64Type(), value);
+        };
+        Value span = domainBuilder.create<arith::SubIOp>(domainLoc, wide(*hi),
+                                                         wide(*lo));
+        Value zero =
+            domainBuilder.create<arith::ConstantIntOp>(domainLoc, 0, 64);
+        Value positive =
+            domainBuilder.create<arith::MaxSIOp>(domainLoc, span, zero);
+        counts[peer] = domainBuilder.create<arith::CeilDivSIOp>(
+            domainLoc, positive, wide(*st));
+      }
+      Value common =
+          domainBuilder.create<arith::MaxSIOp>(domainLoc, counts[0], counts[1]);
+      ancestor.getUpperBoundMutable().assign(common);
+    }
+    if (pairedDomains) {
+      if (!loop) {
+        func.emitError("L1 pipeline error: missing paired Program loop");
+        return signalPassFailure();
+      }
+      // All resident peers here are valid logical programs (the launch checks
+      // an even grid). Reproduce only proved entry-bound arithmetic. Widen the
+      // already evaluated i32 bounds; negative and empty spans remain empty.
+      IRRewriter domainBuilder(func.getContext());
+      domainBuilder.setInsertionPoint(loop);
+      Location domainLoc = loop.getLoc();
+      auto tripCount = [&](Value lower, Value upper, Value step) -> Value {
+        Value lo = domainBuilder.create<arith::ExtSIOp>(
+            domainLoc, domainBuilder.getI64Type(), lower);
+        Value hi = domainBuilder.create<arith::ExtSIOp>(
+            domainLoc, domainBuilder.getI64Type(), upper);
+        Value st = domainBuilder.create<arith::ExtSIOp>(
+            domainLoc, domainBuilder.getI64Type(), step);
+        Value span = domainBuilder.create<arith::SubIOp>(domainLoc, hi, lo);
+        Value zero =
+            domainBuilder.create<arith::ConstantIntOp>(domainLoc, 0, 64);
+        Value positive =
+            domainBuilder.create<arith::MaxSIOp>(domainLoc, span, zero);
+        return domainBuilder.create<arith::CeilDivSIOp>(domainLoc, positive,
+                                                        st);
+      };
+      Value counts[2];
+      for (int peer = 0; peer < 2; ++peer) {
+        IRMapping mapping;
+        Value two =
+            domainBuilder.create<arith::ConstantIntOp>(domainLoc, 2, 32);
+        Value id =
+            domainBuilder.create<arith::MulIOp>(domainLoc, physicalId, two);
+        if (peer) {
+          Value one =
+              domainBuilder.create<arith::ConstantIntOp>(domainLoc, 1, 32);
+          id = domainBuilder.create<arith::AddIOp>(domainLoc, id, one);
+        }
+        Value wideId = domainBuilder.create<arith::ExtSIOp>(
+            domainLoc, logicalId.getType(), id);
+        mapping.map(logicalId, wideId);
+        auto lower =
+            cloneDependency(programLower, vectorScope, mapping, domainBuilder);
+        auto upper =
+            cloneDependency(programUpper, vectorScope, mapping, domainBuilder);
+        auto step =
+            cloneDependency(programStep, vectorScope, mapping, domainBuilder);
+        if (failed(lower) || failed(upper) || failed(step)) {
+          func.emitError(
+              "L1 pipeline error: paired Program bound proof was lost");
+          return signalPassFailure();
+        }
+        counts[peer] = tripCount(*lower, *upper, *step);
+      }
+      Value common =
+          domainBuilder.create<arith::MaxSIOp>(domainLoc, counts[0], counts[1]);
+      Value own = tripCount(programLower, programUpper, programStep);
+      auto balanced = l1prefetch::balanceProgramLoop(loop, common, own, {},
+                                                     inductions, domainBuilder);
+      if (failed(balanced)) {
+        func.emitError(
+            "L1 pipeline error: cannot balance original Program state");
+        return signalPassFailure();
+      }
+      loop = balanced->loop;
+      condition = balanced->active;
+      originalIV = balanced->originalIV;
+      inductions = balanced->scalarInductions;
+    }
+    Value activeCondition;
+    if (condition) {
+      activeCondition = condition.getCondition();
+    } else if (programLoop && loop) {
+      OpBuilder constants(func.getContext());
+      constants.setInsertionPointToStart(loop.getBody());
+      activeCondition =
+          constants.create<arith::ConstantIntOp>(loop.getLoc(), 1, 1);
+    }
+    Value loopOrdinal;
+    if (pairedDomains) {
+      loopOrdinal = loop.getInductionVar();
+    } else if (programLoop) {
+      if (!loop) {
+        func.emitError("L1 pipeline error: Program loop lost its row loop");
+        return signalPassFailure();
+      }
+      OpBuilder builder(func.getContext());
+      builder.setInsertionPointToStart(loop.getBody());
+      Value wideLower = builder.create<arith::ExtSIOp>(
+          loop.getLoc(), builder.getI64Type(), loop.getLowerBound());
+      Value wideIV = builder.create<arith::ExtSIOp>(
+          loop.getLoc(), builder.getI64Type(), loop.getInductionVar());
+      Value wideStep = builder.create<arith::ExtSIOp>(
+          loop.getLoc(), builder.getI64Type(), loop.getStep());
+      Value delta =
+          builder.create<arith::SubIOp>(loop.getLoc(), wideIV, wideLower);
+      loopOrdinal =
+          builder.create<arith::DivSIOp>(loop.getLoc(), delta, wideStep);
+    }
     for (unsigned id = 0; id < inputs; ++id) {
       if (!selectedFill[id])
         continue;
@@ -237,32 +480,40 @@ struct L1PrefetchMaterializePass
       auto argument = dyn_cast<BlockArgument>(pad);
       bool entryValue = pad.getDefiningOp<arith::ConstantOp>() ||
                         (argument && argument.getOwner() == &func.front());
-      Operation *initialization = selectedInit[id]
-                                      ? selectedInit[id].getOperation()
-                                      : selectedFill[id].getOperation();
+      Operation *expectedInitParent =
+          condition ? condition.getOperation() : loop.getOperation();
       if (!independentConsumers || !entryValue ||
-          initialization->getParentOp() != condition.getOperation() ||
-          !initialization->isBeforeInBlock(selectedLoads[id]) ||
           (selectedInit[id] &&
-           std::distance(selectedInit[id].getThenRegion().front().begin(),
-                         selectedInit[id].getThenRegion().front().end()) !=
-               2)) {
+           (selectedInit[id]->getParentOp() != expectedInitParent ||
+            !selectedInit[id]->isBeforeInBlock(selectedLoads[id]) ||
+            std::distance(selectedInit[id].getThenRegion().front().begin(),
+                          selectedInit[id].getThenRegion().front().end()) !=
+                2)) ||
+          (!selectedInit[id] &&
+           (selectedFill[id]->getBlock() != selectedLoads[id]->getBlock() ||
+            !selectedFill[id]->isBeforeInBlock(selectedLoads[id])))) {
         func.emitError("L1 pipeline error: lost original padding placement");
         return signalPassFailure();
       }
     }
     unsigned stores = 0;
-    if (condition)
+    if (programLoop) {
+      vectorScope.walk([&](StoreOp store) {
+        vectorStores.push_back(store);
+        ++stores;
+      });
+    } else if (condition) {
       condition.walk([&](StoreOp store) {
         vectorStores.push_back(store);
         ++stores;
       });
+    }
     auto selectedType = dyn_cast<MemRefType>(selectedAlloc[0].getType());
-    if (!loop || !condition || !stores || !selectedType ||
-        (selectedType.getRank() != 1 && selectedType.getRank() != 2) ||
-        !selectedType.hasStaticShape() || selectedType.getMemorySpace()) {
-      func.emitError("L1 pipeline error: requires matched static rank-1 or "
-                     "rank-2 selected UB tiles");
+    if (!loop || !activeCondition || !stores || !selectedType ||
+        selectedType.getRank() < 1 || !selectedType.hasStaticShape() ||
+        selectedType.getMemorySpace()) {
+      func.emitError(
+          "L1 pipeline error: requires matched static selected UB tiles");
       return signalPassFailure();
     }
 
@@ -287,36 +538,103 @@ struct L1PrefetchMaterializePass
                      "bounds or row alignment");
       return signalPassFailure();
     }
-    auto asTransferView = [&](OpBuilder &builder, Value value) -> Value {
+    auto asTransferView = [&](OpBuilder &builder,
+                              Value value) -> FailureOr<Value> {
       if (!flat)
         return value;
       auto type = cast<MemRefType>(value.getType());
       SmallVector<int64_t> shape{1, type.getDimSize(0)};
-      return builder.create<memref::ExpandShapeOp>(
+      return Value(builder.create<memref::ExpandShapeOp>(
           value.getLoc(), shape, value,
-          SmallVector<ReassociationIndices>{{0, 1}});
+          SmallVector<ReassociationIndices>{{0, 1}}));
     };
 
-    Value logicalId = logicalIdOp->getResult(0);
-    Value physicalId = physicalIdOp->getResult(0);
+    SmallVector<Value> mappedRoots{logicalId, loop.getInductionVar()};
+    if (originalIV)
+      mappedRoots.push_back(originalIV);
+    for (auto induction : inductions)
+      mappedRoots.push_back(induction.argument);
+    if (loopOrdinal)
+      mappedRoots.push_back(loopOrdinal);
+    if (ancestorDomain) {
+      mappedRoots.push_back(ancestor.getInductionVar());
+      mappedRoots.push_back(ancestorIV);
+    }
+    SmallVector<Value> requiredAliases;
+    llvm::SmallDenseSet<Value> visitedAliases;
+    std::function<void(Value)> collectAliases = [&](Value value) {
+      if (!visitedAliases.insert(value).second)
+        return;
+      if (Value original = prefixAliases.lookup(value)) {
+        collectAliases(original);
+        requiredAliases.push_back(value);
+        return;
+      }
+      if (Operation *def = value.getDefiningOp())
+        if (isInside(vectorScope, def))
+          for (Value operand : dependencyInputs(def))
+            collectAliases(operand);
+    };
+    if (ancestorDomain) {
+      for (auto induction : inductions) {
+        collectAliases(induction.initial);
+        collectAliases(induction.increment);
+      }
+      for (unsigned id = 0; id < inputs; ++id) {
+        collectAliases(selectedLoads[id].getSrc());
+        if (selectedTargets[id])
+          for (Value operand : selectedTargets[id]->getOperands())
+            collectAliases(operand);
+        if (selectedInit[id])
+          collectAliases(selectedInit[id].getCondition());
+      }
+      // A prefix join is only a binding. Re-prove its original address slice;
+      // the complete prefix (including scalar reads and tensor fills) is never
+      // reproduced on AIC. Cloning takes place under the original active row.
+      SmallVector<Block *> prefixBlocks{&vectorScope.getRegion().front(),
+                                        ancestor.getBody()};
+      for (Value alias : requiredAliases) {
+        Value source = prefixAliases.lookup(alias);
+        if (source.getDefiningOp())
+          prefixBlocks.push_back(source.getDefiningOp()->getBlock());
+        auto proof = l1prefetch::stagingDependencies(
+            func, vectorScope, mappedRoots, loop, prefixBlocks);
+        proof.allowScalarConditionals();
+        if (!proof.check(source)) {
+          func.emitError(
+              "L1 pipeline error: ancestor prefix address proof was lost");
+          return signalPassFailure();
+        }
+        mappedRoots.push_back(alias);
+      }
+    }
     auto dependencies = l1prefetch::stagingDependencies(
-        func, vectorScope, ValueRange{logicalId, loop.getInductionVar()}, loop,
+        func, vectorScope, mappedRoots, loop,
         {&vectorScope.getRegion().front(), loop.getBody()});
-    if (!dependencies.check(condition.getCondition())) {
+    if (programLoop)
+      dependencies.allowScalarConditionals();
+    if (!dependencies.check(activeCondition)) {
       func.emitError(
           "L1 pipeline error: cannot clone the selected load address slice");
       return signalPassFailure();
     }
     // A source is cloned only inside the copied payload condition. The loop
     // execution condition is preserved in the prologue and lookahead below.
+    SmallVector<Block *> sourceBlocks{&vectorScope.getRegion().front(),
+                                      loop.getBody()};
+    if (condition)
+      sourceBlocks.push_back(&condition.getThenRegion().front());
+    if (ancestorDomain)
+      sourceBlocks.push_back(ancestor.getBody());
     auto sourceDependencies = l1prefetch::stagingDependencies(
-        func, vectorScope, ValueRange{logicalId, loop.getInductionVar()}, loop,
-        {&vectorScope.getRegion().front(), loop.getBody(),
-         &condition.getThenRegion().front()});
+        func, vectorScope, mappedRoots, loop, sourceBlocks);
+    if (programLoop)
+      sourceDependencies.allowScalarConditionals();
     for (unsigned id = 0; id < inputs; ++id)
       if (selectedAlloc[id].getType() != selectedType ||
           selectedLoads[id]->getParentOfType<scf::ForOp>() != loop ||
           selectedLoads[id]->getParentOfType<scf::IfOp>() != condition ||
+          selectedLoads[id]->getParentOfType<scf::ForOp>() != loop ||
           !sourceDependencies.check(selectedLoads[id].getSrc())) {
         func.emitError("program-split selected inputs lost their matched "
                        "tile/address contract");
@@ -346,23 +664,27 @@ struct L1PrefetchMaterializePass
     // analysis. Keep the physical allocation. Unobserved columns need no
     // initialization; observable padding instead retains the original fill and
     // bounds delivery to the live rectangle, rounded to a DMA block below.
-    SmallVector<OpFoldResult, 2> liveRows, liveCols;
+    SmallVector<SmallVector<OpFoldResult>> liveSizes;
     bool boundedRows = false;
     for (unsigned id = 0; id < inputs; ++id) {
       rewriter.setInsertionPoint(selectedLoads[id]);
       // Padding-producing loads initialize the rest of the destination too;
       // retain those rows. PadNull is the normalized no-padding contract.
-      OpFoldResult rows = rewriter.getIndexAttr(transferShape[0]);
       auto padMode = selectedLoads[id].getPadMode();
-      if (!flat && padMode && padMode->getPadmode() == PadMode::PadNull)
-        rows =
-            memref::getMixedSize(rewriter, loc, selectedLoads[id].getSrc(), 0);
-      liveRows.push_back(rows);
-      liveCols.push_back(selectedFill[id]
-                             ? memref::getMixedSize(
-                                   rewriter, loc, selectedLoads[id].getSrc(), 1)
-                             : rewriter.getIndexAttr(transferShape[1]));
-      boundedRows |= getConstantIntValue(rows) != transferShape[0];
+      SmallVector<OpFoldResult> sizes;
+      for (unsigned dim = 0; dim < transferShape.size(); ++dim) {
+        OpFoldResult size = rewriter.getIndexAttr(transferShape[dim]);
+        bool column = dim + 1 == transferShape.size();
+        if ((!flat && !column && padMode &&
+             padMode->getPadmode() == PadMode::PadNull) ||
+            (column && selectedFill[id]))
+          size = memref::getMixedSize(rewriter, loc, selectedLoads[id].getSrc(),
+                                      flat ? 0 : dim);
+        boundedRows |=
+            !column && getConstantIntValue(size) != transferShape[dim];
+        sizes.push_back(size);
+      }
+      liveSizes.push_back(std::move(sizes));
     }
 
     auto l1Space = AddressSpaceAttr::get(func.getContext(), AddressSpace::L1);
@@ -389,8 +711,9 @@ struct L1PrefetchMaterializePass
       }
     }
 
-    rewriter.setInsertionPoint(independentConsumers ? condition.getOperation()
-                                                    : firstAllocation);
+    rewriter.setInsertionPoint(independentConsumers && condition
+                                   ? condition.getOperation()
+                                   : firstAllocation);
     SmallVector<memref::AllocOp> ubAlloc(inputs);
     SmallVector<Value> ubCasts(inputs);
     SmallVector<annotation::MarkOp> replacementMark(inputs);
@@ -406,38 +729,186 @@ struct L1PrefetchMaterializePass
       selectedTensor[id]->setOperand(0, ubCast);
     }
 
+    auto mapConsumerIteration = [&](OpBuilder &builder, Value iteration,
+                                    Value ordinal, bool stream,
+                                    IRMapping &mapping) -> FailureOr<Value> {
+      Value logical = physicalId;
+      if (programLoop) {
+        Value two = builder.create<arith::ConstantIntOp>(loc, 2, 32);
+        logical = builder.create<arith::MulIOp>(loc, physicalId, two);
+        if (stream) {
+          Value one = builder.create<arith::ConstantIntOp>(loc, 1, 32);
+          logical = builder.create<arith::AddIOp>(loc, logical, one);
+        }
+      } else if (stream) {
+        logical =
+            builder.create<arith::AddIOp>(loc, physicalId, runtimeHalfGrid);
+      }
+      if (logical.getType() != logicalId.getType())
+        logical =
+            builder.create<arith::ExtSIOp>(loc, logicalId.getType(), logical);
+      mapping.map(logicalId, logical);
+      if (!programLoop) {
+        mapping.map(loop.getInductionVar(), iteration);
+        return iteration;
+      }
+
+      if (ancestorDomain) {
+        mapping.map(ancestor.getInductionVar(), ancestor.getInductionVar());
+        auto lower =
+            cloneDependency(ancestorLower, vectorScope, mapping, builder);
+        auto step =
+            cloneDependency(ancestorStep, vectorScope, mapping, builder);
+        if (failed(lower) || failed(step))
+          return failure();
+        Value lo =
+            builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), *lower);
+        Value st =
+            builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), *step);
+        Value offset =
+            builder.create<arith::MulIOp>(loc, ancestor.getInductionVar(), st);
+        Value iv = builder.create<arith::AddIOp>(loc, lo, offset);
+        Value original =
+            builder.create<arith::TruncIOp>(loc, ancestorIV.getType(), iv);
+        mapping.map(ancestorIV, original);
+      }
+      FailureOr<Value> lower =
+          cloneDependency(programLower, vectorScope, mapping, builder);
+      FailureOr<Value> step =
+          cloneDependency(programStep, vectorScope, mapping, builder);
+      if (!ordinal || failed(lower) || failed(step))
+        return failure();
+      auto widen = [&](Value value) -> Value {
+        if (value.getType().isInteger(64))
+          return value;
+        return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), value);
+      };
+      Value wideOffset =
+          builder.create<arith::MulIOp>(loc, ordinal, widen(*step));
+      Value wideIteration =
+          builder.create<arith::AddIOp>(loc, widen(*lower), wideOffset);
+      Value consumerIteration = wideIteration;
+      Type originalIVType = pairedDomains ? originalIV.getType()
+                                          : loop.getInductionVar().getType();
+      if (consumerIteration.getType() != originalIVType)
+        consumerIteration =
+            builder.create<arith::TruncIOp>(loc, originalIVType, wideIteration);
+      if (pairedDomains) {
+        mapping.map(loop.getInductionVar(), ordinal);
+        mapping.map(originalIV, consumerIteration);
+      } else {
+        mapping.map(loop.getInductionVar(), consumerIteration);
+      }
+      return consumerIteration;
+    };
+
+    auto mapPrefixAliases = [&](OpBuilder &builder,
+                                IRMapping &mapping) -> LogicalResult {
+      for (Value alias : requiredAliases) {
+        auto original = cloneDependency(prefixAliases.lookup(alias),
+                                        vectorScope, mapping, builder);
+        if (failed(original))
+          return failure();
+        mapping.map(alias, *original);
+      }
+      return success();
+    };
+
+    // mapConsumerIteration establishes IDs/IVs needed to decide participation.
+    // Recurrence operands may originally execute only in the loop body (e.g.
+    // a guarded runtime division). Every caller reconstructs them below its
+    // peer's active/domain guard, including prologue and lookahead.
+    auto mapScalarInductions = [&](OpBuilder &builder, Value ordinal,
+                                   IRMapping &mapping) -> LogicalResult {
+      for (auto induction : inductions) {
+        auto initial =
+            cloneDependency(induction.initial, vectorScope, mapping, builder);
+        auto increment =
+            cloneDependency(induction.increment, vectorScope, mapping, builder);
+        if (failed(initial) || failed(increment))
+          return failure();
+        Type type = induction.argument.getType();
+        unsigned width = cast<IntegerType>(type).getWidth();
+        Value count = ordinal;
+        if (width < 64)
+          count = builder.create<arith::TruncIOp>(loc, type, ordinal);
+        else if (width > 64)
+          count = builder.create<arith::ExtUIOp>(loc, type, ordinal);
+        Value delta = builder.create<arith::MulIOp>(loc, count, *increment);
+        Value current =
+            induction.subtract
+                ? Value(builder.create<arith::SubIOp>(loc, *initial, delta))
+                : Value(builder.create<arith::AddIOp>(loc, *initial, delta));
+        mapping.map(induction.argument, current);
+      }
+      return success();
+    };
+
     auto emitPrefetchPair = [&](OpBuilder &builder, Value iteration,
-                                int bank) -> LogicalResult {
+                                Value ordinal, int bank) -> LogicalResult {
       for (int stream = 0; stream < 2; ++stream) {
         IRMapping mapping;
-        mapping.map(loop.getInductionVar(), iteration);
-        Value cubeLogical = physicalId;
-        if (stream == 1) {
-          Value offset = runtimeHalfGrid;
-          cubeLogical = builder.create<arith::AddIOp>(loc, physicalId, offset);
-        }
-        if (cubeLogical.getType() != logicalId.getType())
-          cubeLogical = builder.create<arith::ExtSIOp>(loc, logicalId.getType(),
-                                                       cubeLogical);
-        mapping.map(logicalId, cubeLogical);
+        FailureOr<Value> consumerIteration =
+            mapConsumerIteration(builder, iteration, ordinal, stream, mapping);
+        if (failed(consumerIteration))
+          return failure();
 
-        FailureOr<Value> clonedCondition = cloneDependency(
-            condition.getCondition(), vectorScope, mapping, builder);
+        FailureOr<Value> clonedCondition =
+            cloneDependency(activeCondition, vectorScope, mapping, builder);
         if (failed(clonedCondition))
           return failure();
         auto cubeIf = builder.create<scf::IfOp>(loc, *clonedCondition,
                                                 /*withElseRegion=*/false);
         OpBuilder::InsertionGuard guard(builder);
         builder.setInsertionPointToStart(&cubeIf.getThenRegion().front());
+        if (programLoop) {
+          auto lower =
+              cloneDependency(programLower, vectorScope, mapping, builder);
+          auto upper =
+              cloneDependency(programUpper, vectorScope, mapping, builder);
+          auto step =
+              cloneDependency(programStep, vectorScope, mapping, builder);
+          if (failed(lower) || failed(upper) || failed(step))
+            return failure();
+          auto wide = [&](Value value) -> Value {
+            return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(),
+                                                  value);
+          };
+          Value span =
+              builder.create<arith::SubIOp>(loc, wide(*upper), wide(*lower));
+          Value offset =
+              builder.create<arith::MulIOp>(loc, ordinal, wide(*step));
+          Value inDomain = builder.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::slt, offset, span);
+          auto inDomainIf = builder.create<scf::IfOp>(loc, inDomain, false);
+          builder.setInsertionPointToStart(&inDomainIf.getThenRegion().front());
+        }
+        if (failed(mapPrefixAliases(builder, mapping)) ||
+            failed(mapScalarInductions(builder, ordinal, mapping)))
+          return failure();
         for (unsigned id = 0; id < inputs; ++id) {
           FailureOr<Value> source = cloneDependency(
               selectedLoads[id].getSrc(), vectorScope, mapping, builder);
           if (failed(source))
             return failure();
           Value staging = builder.create<memref::AllocOp>(loc, transferType);
-          mapping.map(selectedLoads[id].getSrc(),
-                      asTransferView(builder, *source));
+          FailureOr<Value> transferSource = asTransferView(builder, *source);
+          if (failed(transferSource))
+            return failure();
+          mapping.map(selectedLoads[id].getSrc(), *transferSource);
           mapping.map(selectedAlloc[id].getResult(), staging);
+          if (selectedTargets[id]) {
+            SmallVector<OpFoldResult> offsets(transferShape.size(),
+                                              builder.getIndexAttr(0));
+            SmallVector<OpFoldResult> strides(transferShape.size(),
+                                              builder.getIndexAttr(1));
+            SmallVector<OpFoldResult> sizes;
+            for (unsigned dim = 0; dim < transferShape.size(); ++dim)
+              sizes.push_back(memref::getMixedSize(builder, loc, staging, dim));
+            Value liveStaging = builder.create<memref::SubViewOp>(
+                loc, staging, offsets, sizes, strides);
+            mapping.map(selectedLoads[id].getDst(), liveStaging);
+          }
           auto stagingLoad =
               cast<LoadOp>(builder.clone(*selectedLoads[id], mapping));
           stagingLoad->removeAttr(kL1PrefetchPreservePadding);
@@ -494,7 +965,11 @@ struct L1PrefetchMaterializePass
       auto entered = rewriter.create<scf::IfOp>(loc, enters, false);
       rewriter.setInsertionPointToStart(&entered.getThenRegion().front());
     }
-    if (failed(emitPrefetchPair(rewriter, loop.getLowerBound(), 0))) {
+    Value prologueOrdinal =
+        programLoop ? rewriter.create<arith::ConstantIntOp>(loc, 0, 64)
+                    : Value{};
+    if (failed(emitPrefetchPair(rewriter, loop.getLowerBound(), prologueOrdinal,
+                                0))) {
       func.emitError("L1 pipeline error: failed to clone the L1 prologue");
       return signalPassFailure();
     }
@@ -503,23 +978,35 @@ struct L1PrefetchMaterializePass
 
     // The parity calculation is loop-uniform and dominates both the guarded
     // current delivery and the next-iteration prefetch.
-    rewriter.setInsertionPoint(condition);
-    Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
-    Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
-    Value parity =
-        rewriter.create<arith::RemSIOp>(loc, loop.getInductionVar(), two);
+    rewriter.setInsertionPoint(condition ? condition.getOperation()
+                                         : firstLoad);
+    unsigned ordinalWidth = programLoop ? 64 : 32;
+    Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, ordinalWidth);
+    Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, ordinalWidth);
+    Value parity = rewriter.create<arith::RemSIOp>(
+        loc, programLoop ? loopOrdinal : loop.getInductionVar(), two);
     Value useBankZero = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::eq, parity, zero);
 
     // Keep delivery and opposite-bank prefetch in the same parity branch.
     // Separate parity checks hide their mutual exclusion from GraphSyncSolver
     // and introduce a false same-iteration MTE1 -> MTE2 dependency.
-    rewriter.setInsertionPoint(independentConsumers ? condition.getOperation()
-                                                    : firstLoad);
-    Value nextIteration = rewriter.create<arith::AddIOp>(
-        loc, loop.getInductionVar(), loop.getStep());
-    Value hasNext = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::slt, nextIteration, loop.getUpperBound());
+    rewriter.setInsertionPoint(independentConsumers && condition
+                                   ? condition.getOperation()
+                                   : firstLoad);
+    Value nextIteration = loop.getInductionVar();
+    if (!programLoop)
+      nextIteration = rewriter.create<arith::AddIOp>(
+          loc, loop.getInductionVar(), loop.getStep());
+    Value hasNext;
+    if (!programLoop)
+      hasNext = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::slt, nextIteration, loop.getUpperBound());
+    Value nextOrdinal;
+    if (programLoop) {
+      Value step = rewriter.create<arith::ConstantIntOp>(loc, 1, 64);
+      nextOrdinal = rewriter.create<arith::AddIOp>(loc, loopOrdinal, step);
+    }
     // The original vector fill must complete before the AIC overwrites the live
     // rectangle. Keep its original condition and value; the shared solver sees
     // this write to the very same UB allocation and owns the cross-core fence.
@@ -531,17 +1018,12 @@ struct L1PrefetchMaterializePass
           rewriter.create<arith::ConstantIntOp>(loc, 0, 1);
       for (unsigned stream = 0; stream < 2; ++stream) {
         IRMapping mapping;
-        Value logical = physicalId;
-        if (stream)
-          logical =
-              rewriter.create<arith::AddIOp>(loc, logical, runtimeHalfGrid);
-        if (logical.getType() != logicalId.getType())
-          logical = rewriter.create<arith::ExtSIOp>(loc, logicalId.getType(),
-                                                    logical);
-        mapping.map(logicalId, logical);
-        mapping.map(loop.getInductionVar(), loop.getInductionVar());
-        auto active = cloneDependency(condition.getCondition(), vectorScope,
-                                      mapping, rewriter);
+        FailureOr<Value> consumerIteration = mapConsumerIteration(
+            rewriter, loop.getInductionVar(), loopOrdinal, stream, mapping);
+        if (failed(consumerIteration))
+          return signalPassFailure();
+        auto active =
+            cloneDependency(activeCondition, vectorScope, mapping, rewriter);
         if (failed(active))
           return signalPassFailure();
         auto needs = rewriter.create<scf::IfOp>(loc, rewriter.getI1Type(),
@@ -549,6 +1031,9 @@ struct L1PrefetchMaterializePass
         {
           OpBuilder::InsertionGuard guard(rewriter);
           rewriter.setInsertionPointToStart(&needs.getThenRegion().front());
+          if (failed(mapPrefixAliases(rewriter, mapping)) ||
+              failed(mapScalarInductions(rewriter, loopOrdinal, mapping)))
+            return signalPassFailure();
           Value partial = rewriter.create<arith::ConstantIntOp>(loc, 0, 1);
           for (unsigned id = 0; id < inputs; ++id) {
             if (!selectedFill[id])
@@ -583,12 +1068,18 @@ struct L1PrefetchMaterializePass
         llvm::append_range(keys, oldKeys.getValue());
       keys.push_back(rewriter.getStringAttr(kL1PrefetchInitPair));
       mark.setKeysAttr(rewriter.getArrayAttr(keys));
-      mark->moveBefore(condition);
-      auto initialize =
-          rewriter.create<scf::IfOp>(loc, condition.getCondition(), false);
-      initialize->setAttr(kL1PrefetchInitGuard, rewriter.getUnitAttr());
+      mark->moveBefore(condition ? condition.getOperation()
+                                 : selectedLoad.getOperation());
+      // A true wrapper is folded before balancing and would lose its init
+      // provenance. In that case annotate the surviving original fill guard.
+      scf::IfOp initialize;
+      if (!getConstantIntValue(activeCondition).value_or(0)) {
+        initialize = rewriter.create<scf::IfOp>(loc, activeCondition, false);
+        initialize->setAttr(kL1PrefetchInitGuard, rewriter.getUnitAttr());
+      }
       OpBuilder::InsertionGuard insertionGuard(rewriter);
-      rewriter.setInsertionPointToStart(&initialize.getThenRegion().front());
+      if (initialize)
+        rewriter.setInsertionPointToStart(&initialize.getThenRegion().front());
       IRMapping mapping;
       for (unsigned id = 0; id < inputs; ++id) {
         if (!selectedFill[id])
@@ -607,7 +1098,9 @@ struct L1PrefetchMaterializePass
         Operation *initialization = selectedInit[id]
                                         ? selectedInit[id].getOperation()
                                         : selectedFill[id].getOperation();
-        rewriter.clone(*initialization, mapping);
+        Operation *cloned = rewriter.clone(*initialization, mapping);
+        if (!initialize && isa<scf::IfOp>(cloned))
+          cloned->setAttr(kL1PrefetchInitGuard, rewriter.getUnitAttr());
       }
     }
     auto selectCurrentBank =
@@ -625,11 +1118,13 @@ struct L1PrefetchMaterializePass
         // opposite L1 bank; GraphSync owns its previous-reader dependency.
         // Restore the insertion point so delivery remains after this prefetch.
         OpBuilder::InsertionGuard prefetchGuard(rewriter);
-        auto prefetchNext =
-            rewriter.create<scf::IfOp>(loc, hasNext, /*withElseRegion=*/false);
-        rewriter.setInsertionPointToStart(
-            &prefetchNext.getThenRegion().front());
-        if (failed(emitPrefetchPair(rewriter, nextIteration, 1 - bank))) {
+        if (!programLoop) {
+          auto prefetchNext = rewriter.create<scf::IfOp>(loc, hasNext, false);
+          rewriter.setInsertionPointToStart(
+              &prefetchNext.getThenRegion().front());
+        }
+        if (failed(emitPrefetchPair(rewriter, nextIteration, nextOrdinal,
+                                    1 - bank))) {
           func.emitError(
               "L1 pipeline error: failed to clone the next prefetch");
           return signalPassFailure();
@@ -643,53 +1138,70 @@ struct L1PrefetchMaterializePass
         // load is active. Guard the payload per consumer; ConsumerSync places
         // handback/readiness outside this guard, including for empty consumers.
         IRMapping mapping;
+        if (programLoop || independentConsumers || boundedRows) {
+          FailureOr<Value> consumerIteration = mapConsumerIteration(
+              rewriter, loop.getInductionVar(), loopOrdinal, stream, mapping);
+          if (failed(consumerIteration))
+            return signalPassFailure();
+        }
         if (independentConsumers || boundedRows) {
-          Value cubeLogical = physicalId;
-          if (stream)
-            cubeLogical = rewriter.create<arith::AddIOp>(loc, physicalId,
-                                                         runtimeHalfGrid);
-          if (cubeLogical.getType() != logicalId.getType())
-            cubeLogical = rewriter.create<arith::ExtSIOp>(
-                loc, logicalId.getType(), cubeLogical);
-          mapping.map(logicalId, cubeLogical);
-          mapping.map(loop.getInductionVar(), loop.getInductionVar());
-          auto active = cloneDependency(condition.getCondition(), vectorScope,
-                                        mapping, rewriter);
+          auto active =
+              cloneDependency(activeCondition, vectorScope, mapping, rewriter);
           if (failed(active))
             return signalPassFailure();
           auto delivery = rewriter.create<scf::IfOp>(loc, *active, false);
           rewriter.setInsertionPointToStart(&delivery.getThenRegion().front());
         }
+        if (failed(mapPrefixAliases(rewriter, mapping)) ||
+            failed(mapScalarInductions(rewriter, loopOrdinal, mapping)))
+          return signalPassFailure();
         for (unsigned id = 0; id < inputs; ++id) {
           Value source = l1Tiles[id][stream][bank];
-          Value target = asTransferView(rewriter, ubAlloc[id].getResult());
-          OpFoldResult rows = liveRows[id];
-          OpFoldResult cols = liveCols[id];
-          if (getConstantIntValue(rows) != transferShape[0] ||
-              getConstantIntValue(cols) != transferShape[1]) {
-            if (auto value = dyn_cast<Value>(rows)) {
-              auto cloned =
-                  cloneDependency(value, vectorScope, mapping, rewriter);
-              if (failed(cloned))
-                return signalPassFailure();
-              rows = *cloned;
+          auto transferTarget =
+              asTransferView(rewriter, ubAlloc[id].getResult());
+          if (failed(transferTarget))
+            return signalPassFailure();
+          Value target = *transferTarget;
+          SmallVector<OpFoldResult> targetOffsets;
+          if (auto originalTarget = selectedTargets[id]) {
+            for (OpFoldResult offset : originalTarget.getMixedOffsets()) {
+              if (auto value = dyn_cast<Value>(offset)) {
+                auto cloned =
+                    cloneDependency(value, vectorScope, mapping, rewriter);
+                if (failed(cloned))
+                  return signalPassFailure();
+                offset = *cloned;
+              }
+              targetOffsets.push_back(offset);
             }
-            if (auto value = dyn_cast<Value>(cols)) {
-              auto cloned =
-                  cloneDependency(value, vectorScope, mapping, rewriter);
-              if (failed(cloned))
-                return signalPassFailure();
-              cols = *cloned;
+          }
+          if (flat && !targetOffsets.empty())
+            targetOffsets.insert(targetOffsets.begin(),
+                                 rewriter.getIndexAttr(0));
+          SmallVector<OpFoldResult> sizes(liveSizes[id]);
+          bool bounded = llvm::any_of(llvm::enumerate(sizes), [&](auto entry) {
+            return getConstantIntValue(entry.value()) !=
+                   transferShape[entry.index()];
+          });
+          if (bounded || selectedTargets[id]) {
+            for (OpFoldResult &size : sizes) {
+              if (auto value = dyn_cast<Value>(size)) {
+                auto cloned =
+                    cloneDependency(value, vectorScope, mapping, rewriter);
+                if (failed(cloned))
+                  return signalPassFailure();
+                size = *cloned;
+              }
             }
             if (selectedFill[id]) {
               // The ND helper encodes length and gaps in 32-byte units. Round
-              // the extent before forming both views so its row pitch remains
-              // the physical tile pitch, including for an unaligned live tail.
+              // only the final contiguous dimension. Leading dimensions keep
+              // their original live extents and physical allocation strides.
               Value width =
-                  getValueOrCreateConstantIndexOp(rewriter, loc, cols);
+                  getValueOrCreateConstantIndexOp(rewriter, loc, sizes.back());
               Value unit = rewriter.create<arith::ConstantIndexOp>(
                   loc, 256 / selectedType.getElementTypeBitWidth());
-              cols =
+              sizes.back() =
                   rewriter
                       .create<arith::MulIOp>(
                           loc,
@@ -697,13 +1209,16 @@ struct L1PrefetchMaterializePass
                           unit)
                       .getResult();
             }
-            SmallVector<OpFoldResult> offsets(2, rewriter.getIndexAttr(0));
-            SmallVector<OpFoldResult> strides(2, rewriter.getIndexAttr(1));
-            SmallVector<OpFoldResult> sizes{rows, cols};
+            SmallVector<OpFoldResult> offsets(sizes.size(),
+                                              rewriter.getIndexAttr(0));
+            SmallVector<OpFoldResult> strides(sizes.size(),
+                                              rewriter.getIndexAttr(1));
             source = rewriter.create<memref::SubViewOp>(loc, source, offsets,
                                                         sizes, strides);
-            target = rewriter.create<memref::SubViewOp>(loc, target, offsets,
-                                                        sizes, strides);
+            if (targetOffsets.empty())
+              targetOffsets = offsets;
+            target = rewriter.create<memref::SubViewOp>(
+                loc, target, targetOffsets, sizes, strides);
           }
           auto copy =
               rewriter.create<L12UBOp>(loc, TypeRange{}, source, target);
@@ -719,8 +1234,8 @@ struct L1PrefetchMaterializePass
       if (!selectedFill[id])
         continue;
       rewriter.setInsertionPoint(selectedLoads[id]);
-      Value cols = getValueOrCreateConstantIndexOp(rewriter, loc, liveCols[id]);
-      Value rows = getValueOrCreateConstantIndexOp(rewriter, loc, liveRows[id]);
+      Value cols =
+          getValueOrCreateConstantIndexOp(rewriter, loc, liveSizes[id].back());
       Value unit = rewriter.create<arith::ConstantIndexOp>(
           loc, 256 / selectedType.getElementTypeBitWidth());
       Value rounded = rewriter.create<arith::MulIOp>(
@@ -731,12 +1246,23 @@ struct L1PrefetchMaterializePass
           loc, arith::CmpIPredicate::ne, tail, zeroIndex);
       auto repair = rewriter.create<scf::IfOp>(loc, needsRepair, false);
       rewriter.setInsertionPointToStart(&repair.getThenRegion().front());
-      Value dst = rewriter.create<memref::SubViewOp>(
-          loc, ubCasts[id],
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(0), cols},
-          SmallVector<OpFoldResult>{rows, tail},
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(1),
-                                    rewriter.getIndexAttr(1)});
+      SmallVector<OpFoldResult> offsets;
+      if (auto originalTarget = selectedTargets[id])
+        llvm::append_range(offsets, originalTarget.getMixedOffsets());
+      else
+        offsets.assign(selectedType.getRank(), rewriter.getIndexAttr(0));
+      Value targetColumn =
+          getValueOrCreateConstantIndexOp(rewriter, loc, offsets.back());
+      offsets.back() =
+          rewriter.create<arith::AddIOp>(loc, targetColumn, cols).getResult();
+      SmallVector<OpFoldResult> sizes(liveSizes[id]);
+      if (flat)
+        sizes.erase(sizes.begin());
+      SmallVector<OpFoldResult> strides(selectedType.getRank(),
+                                        rewriter.getIndexAttr(1));
+      sizes.back() = tail;
+      Value dst = rewriter.create<memref::SubViewOp>(loc, ubCasts[id], offsets,
+                                                     sizes, strides);
       rewriter.create<VBrcOp>(loc, TypeRange{}, selectedFill[id].getSrc(), dst);
       rewriter.eraseOp(selectedInit[id] ? selectedInit[id].getOperation()
                                         : selectedFill[id].getOperation());
@@ -763,8 +1289,14 @@ struct L1PrefetchMaterializePass
 
     for (unsigned id = 0; id < inputs; ++id) {
       rewriter.eraseOp(selectedLoads[id]);
-      if (selectedViews[id])
-        rewriter.eraseOp(selectedViews[id]);
+      if (selectedTargets[id]) {
+        if (!selectedTargets[id].use_empty()) {
+          func.emitError("L1 pipeline error: obsolete selected destination "
+                         "view remains live");
+          return signalPassFailure();
+        }
+        rewriter.eraseOp(selectedTargets[id]);
+      }
       rewriter.eraseOp(selectedMark[id]);
       rewriter.eraseOp(selectedAlloc[id]);
     }
@@ -778,7 +1310,13 @@ struct L1PrefetchMaterializePass
         op.moveBefore(scope);
       rewriter.eraseOp(scope);
     };
+    for (auto mark : ancestorMarks)
+      rewriter.eraseOp(mark);
+    if (ancestor)
+      ancestor->removeAttr("program_split.ancestor_loop");
     loop->removeAttr(l1prefetch::kNonemptyTileStream);
+    func.walk(
+        [&](Operation *op) { op->removeAttr("program_split.stable_read"); });
     inlineScope(prologueScope);
     inlineScope(vectorScope);
   }

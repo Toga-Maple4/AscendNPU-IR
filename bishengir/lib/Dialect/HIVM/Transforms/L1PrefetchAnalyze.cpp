@@ -1,8 +1,8 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  */
-#include "L1PrefetchFacts.h"
 #include "L1PrefetchAddress.h"
+#include "L1PrefetchFacts.h"
 #include "bishengir/Dialect/Analysis/VFFusion/CostModelInfo/CostModelInfo.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
@@ -138,14 +138,16 @@ bool expectedTileView(Operation *op, Value base, MemRefType tile,
 
 } // namespace
 
-static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
+static CandidateResult analyzeAndAttachCandidate(ModuleOp module,
+                                                 bool ordinaryAutoBlockify) {
   auto func = hivm::getL1PrefetchPSEntry(module);
   if (!func)
     return {false, "multiple_or_missing_functions"};
   auto mixMode = func->getAttrOfType<StringAttr>("mix_mode");
   auto parallelMode = func->getAttrOfType<StringAttr>("parallel_mode");
   if (!mixMode || mixMode.getValue() != "aiv" || !parallelMode ||
-      parallelMode.getValue() != "simd")
+      (parallelMode.getValue() != "simd" &&
+       parallelMode.getValue() != "mix_simd_simt"))
     return {false, "not_pure_vector"};
   // Every schedule moves future loads ahead of current stores. This is a caller
   // premise, independent of the loop shape or number of selected inputs.
@@ -158,10 +160,54 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
   if (!layout)
     return {false, "unsupported_kernel_abi"};
   hivm::l1prefetch::EffectInventory inventory(func);
-  if (!inventory.metadataLoads.empty() || inventory.loops.size() != 1) {
+  if (parallelMode.getValue() == "mix_simd_simt" &&
+      !hivm::l1prefetch::programPayloadLoop(func, inventory))
+    return {false, "not_pure_vector"};
+  auto domain = inventory.loadedLoopDomain(func);
+  if (domain.kind == hivm::l1prefetch::LoadedLoopDomain::Kind::Ambiguous)
+    return {false, "ambiguous_loaded_loop_domain"};
+  if (domain.kind != hivm::l1prefetch::LoadedLoopDomain::Kind::Unique &&
+      hivm::l1prefetch::programPayloadLoop(func, inventory)) {
+    if (hivm::isL1PrefetchSSBUFEnabled())
+      return {false, "program_loop_unsupported_ssbuf_release"};
+    // New complete-program loops preserve the ordinary virtual AIV streams.
+    // The compiler configuration, not a caller IR annotation, establishes that
+    // AutoBlockify would run. Its size=1 mapping is t + n*VECTOR_CORE_COUNT.
+    if (!ordinaryAutoBlockify)
+      return {false, "program_loop_missing_ordinary_blockify_provenance"};
+    if (auto size = func->getAttrOfType<IntegerAttr>("auto_blockify_size");
+        size && size.getInt() != 1)
+      return {false, "program_loop_unsupported_ordinary_blockify_size"};
+    auto target = hacc::utils::getTargetDevice(module);
+    if (!target)
+      return {false, "program_loop_missing_ordinary_target"};
+    auto spec = hacc::utils::getNPUTargetSpec(module).value_or(
+        hacc::utils::getNPUTargetSpecAttr(module.getContext(), *target,
+                                          func.getLoc()));
+    auto vectorSpec =
+        spec.getSpecForIdentifierEnum(hacc::DeviceSpec::VECTOR_CORE_COUNT);
+    auto cubeSpec =
+        spec.getSpecForIdentifierEnum(hacc::DeviceSpec::CUBE_CORE_COUNT);
+    auto vectors = vectorSpec ? dyn_cast<IntegerAttr>(vectorSpec.getValue())
+                              : IntegerAttr();
+    auto cubes =
+        cubeSpec ? dyn_cast<IntegerAttr>(cubeSpec.getValue()) : IntegerAttr();
+    if (!vectors || !cubes || cubes.getInt() <= 0 ||
+        cubes.getInt() > std::numeric_limits<int32_t>::max() / 2 ||
+        vectors.getInt() != 2 * cubes.getInt())
+      return {false, "program_loop_unproved_ordinary_core_ratio"};
+    func->setAttr("l1_prefetch_ps.ordinary_vector_stride", vectors);
     std::string reason =
-        !inventory.metadataLoads.empty()
-            ? hivm::analyzeJaggedTileCandidate(func, *layout, inventory)
+        hivm::analyzeNestedTileCandidate(func, *layout, inventory);
+    return {reason.empty(), reason.empty() ? "accepted" : reason};
+  }
+  if (parallelMode.getValue() != "simd")
+    return {false, "not_pure_vector"};
+  if (domain.kind == hivm::l1prefetch::LoadedLoopDomain::Kind::Unique ||
+      inventory.loops.size() != 1) {
+    std::string reason =
+        domain.kind == hivm::l1prefetch::LoadedLoopDomain::Kind::Unique
+            ? hivm::analyzeJaggedTileCandidate(func, *layout, inventory, domain)
             : hivm::analyzeNestedTileCandidate(func, *layout, inventory);
     return {reason.empty(), reason.empty() ? "accepted" : reason};
   }
@@ -172,8 +218,7 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
   auto &stores = inventory.stores;
   auto &toTensors = inventory.tensors;
   unsigned reinterpretCount = inventory.bases.size();
-  bool disallowed =
-      inventory.hasUnsupportedOperation();
+  bool disallowed = inventory.hasUnsupportedOperation();
   if (disallowed || loops.size() != 1 || ifs.size() != 1 ||
       copies.size() != 1 || allocs.size() != 1 || stores.size() != 1 ||
       reinterpretCount != 2 || toTensors.size() != 1)
@@ -219,7 +264,8 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
     return {false, "unsupported_logical_grid"};
   // Separate correctness tightening for the fixed Persistent domain. Individual
   // i32 counts do not bound their products. Mirror valid_persistent_tiles using
-  // division guards, so even the checker never evaluates an overflowing product.
+  // division guards, so even the checker never evaluates an overflowing
+  // product.
   auto steps = hivm::l1prefetch::integer(loop.getUpperBound());
   auto tasks = hivm::l1prefetch::integer(cmp.getRhs());
   if (logicalConstant && steps && tasks) {
@@ -271,8 +317,10 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
                    stride, equality))
     return {false, "unproved_store_partition"};
 
-  if (!hivm::l1prefetch::hasStagingEffects(func, inventory, {}))
-    return {false, "unmodelled_memory_dependency"};
+  if (auto reason =
+          hivm::l1prefetch::stagingEffectsFailure(func, *layout, inventory, {});
+      !reason.empty())
+    return {false, reason.str()};
 
   // With q in [0,N), each row task is q + N*floor(step/columns).
   // Distinct (q,round) pairs have distinct rows; step%columns selects
@@ -281,8 +329,12 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module) {
   // contract, so moving complete q programs onto the same AIV preserves all
   // defined inter-program dependencies.
   if (failed(hivm::l1prefetch::publishAcceptedFacts(
-      func, {hivm::l1prefetch::AccessSchedule::Persistent, roles, logicalPrograms,
-             loop.getUpperBound(), cmp.getRhs()})))
+          func, {hivm::l1prefetch::AccessSchedule::Persistent,
+                 roles,
+                 logicalPrograms,
+                 loop.getUpperBound(),
+                 cmp.getRhs(),
+                 {}})))
     return {false, "inconsistent_accepted_facts"};
   OpBuilder builder(module.getContext());
   loop->setAttr("l1_prefetch_ps.outer", builder.getUnitAttr());
@@ -367,7 +419,7 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
       auto info = op->getRegisteredInfo();
       auto found = info ? costs.find(info->getTypeID()) : costs.end();
       auto element = type.getElementType();
-      auto costType = element.isF32() ? analysis::TypeKind::F32
+      auto costType = element.isF32()   ? analysis::TypeKind::F32
                       : element.isF16() ? analysis::TypeKind::F16
                                         : analysis::TypeKind::Unknown;
       std::optional<int> issueInterval;
@@ -387,13 +439,11 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
         // add -1, add +1, divide. Reuse its seven primitive FP32 costs
         // (currently 1+1+1+4+1+1+4=13), without changing VF fusion's table.
         int total = 0;
-        for (TypeID id : {TypeID::get<arith::MinimumFOp>(),
-                          TypeID::get<arith::MaximumFOp>(),
-                          TypeID::get<arith::MulFOp>(),
-                          TypeID::get<math::ExpOp>(),
-                          TypeID::get<arith::AddFOp>(),
-                          TypeID::get<arith::AddFOp>(),
-                          TypeID::get<arith::DivFOp>()}) {
+        for (TypeID id :
+             {TypeID::get<arith::MinimumFOp>(),
+              TypeID::get<arith::MaximumFOp>(), TypeID::get<arith::MulFOp>(),
+              TypeID::get<math::ExpOp>(), TypeID::get<arith::AddFOp>(),
+              TypeID::get<arith::AddFOp>(), TypeID::get<arith::DivFOp>()}) {
           auto primitive = costs.find(id);
           if (primitive == costs.end() ||
               !primitive->second.count(analysis::TypeKind::F32)) {
@@ -432,7 +482,8 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
     // Deferred considerations (not gates): the former score-64 threshold,
     // multiple inputs, 32-byte alignment/fragmentation, metadata-dependent trip
     // counts and baseline overlap. Pure copies score zero naturally; there is
-    // no independent copy-kernel rejection. Revisit only with separate evidence.
+    // no independent copy-kernel rejection. Revisit only with separate
+    // evidence.
   };
   evaluate();
   return facts;
@@ -459,6 +510,18 @@ void reportProfitability(func::FuncOp func) {
 
 struct L1PrefetchAnalyzePass
     : impl::L1PrefetchAnalyzeBase<L1PrefetchAnalyzePass> {
+  L1PrefetchAnalyzePass() = default;
+  explicit L1PrefetchAnalyzePass(bool enabled) {
+    ordinaryAutoBlockify = enabled;
+  }
+  L1PrefetchAnalyzePass(const L1PrefetchAnalyzePass &other)
+      : impl::L1PrefetchAnalyzeBase<L1PrefetchAnalyzePass>(other) {
+    ordinaryAutoBlockify = bool(other.ordinaryAutoBlockify);
+  }
+  Pass::Option<bool> ordinaryAutoBlockify{
+      *this, "ordinary-auto-blockify", llvm::cl::init(false),
+      llvm::cl::desc("Ordinary pipeline uses AutoBlockify (compiler "
+                     "configuration provenance)")};
   void runOnOperation() override {
     ModuleOp module = getOperation();
     // Reanalysis replaces its annotations, never inherits a prior acceptance.
@@ -480,7 +543,7 @@ struct L1PrefetchAnalyzePass
     if (!hacc::utils::isAscend950(module))
       result = {false, "unsupported_target"};
     else
-      result = analyzeAndAttachCandidate(module);
+      result = analyzeAndAttachCandidate(module, ordinaryAutoBlockify);
     for (auto func : module.getOps<func::FuncOp>()) {
       if (func.isExternal())
         continue;
@@ -501,6 +564,11 @@ struct L1PrefetchAnalyzePass
 } // namespace
 std::unique_ptr<Pass> mlir::hivm::createL1PrefetchAnalyzePass() {
   return std::make_unique<L1PrefetchAnalyzePass>();
+}
+
+std::unique_ptr<Pass>
+mlir::hivm::createL1PrefetchAnalyzePass(bool ordinaryAutoBlockify) {
+  return std::make_unique<L1PrefetchAnalyzePass>(ordinaryAutoBlockify);
 }
 
 mlir::hivm::L1PrefetchPSProfitability
