@@ -150,3 +150,21 @@ func.func @new_l1_aiv_reduction(%a: tensor<4x32xf32>, %b: tensor<4x32xf32>) -> t
   }
   return %sum : tensor<4xf32>
 }
+
+// -----
+
+// Broadcast and its consumers keep the ordinary dimension-aware VF path too.
+// Flattening only the add would force a full tile broadcast intermediate.
+// CHECK-LABEL: func.func @new_l1_aiv_broadcast(
+// CHECK-NOT: tensor.collapse_shape
+// CHECK: %[[BROADCAST:.*]] = linalg.broadcast
+// CHECK-NOT: tensor.expand_shape
+// CHECK: linalg.elemwise_binary
+// CHECK-SAME: ins(%{{.*}}, %[[BROADCAST]] : tensor<4x32xf32>, tensor<4x32xf32>)
+func.func @new_l1_aiv_broadcast(%a: tensor<4x32xf32>, %b: tensor<32xf32>) -> tensor<4x32xf32>
+    attributes {hivm.func_core_type = #hivm.func_core_type<AIV>, hivm.part_of_mix, program_split.transformed} {
+  %empty = tensor.empty() : tensor<4x32xf32>
+  %broadcast = linalg.broadcast ins(%b : tensor<32xf32>) outs(%empty : tensor<4x32xf32>) dimensions = [0]
+  %sum = linalg.elemwise_binary {fun = #linalg.binary_fn<add>} ins(%a, %broadcast : tensor<4x32xf32>, tensor<4x32xf32>) outs(%empty : tensor<4x32xf32>) -> tensor<4x32xf32>
+  return %sum : tensor<4x32xf32>
+}

@@ -187,6 +187,10 @@ LogicalResult runNormalizeRegBase(Operation *op, bool enableHighPrecision,
 std::unique_ptr<Pass>
 createHFusionNormalizeSliceOpsPass(bool skipAlignedSlice = false);
 
+/// Reuse generic-to-named normalization for named elementwise consumers before
+/// scalar broadcast inlining on an originally vector-only New-L1 consumer.
+LogicalResult normalizeNamedElementwiseForScalarInlining(func::FuncOp func);
+
 /// Create a pass to inline broadcast-like op
 std::unique_ptr<Pass> createHFusionInlineBrcPass();
 

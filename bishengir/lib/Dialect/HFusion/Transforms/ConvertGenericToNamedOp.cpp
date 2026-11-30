@@ -21,6 +21,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -76,8 +77,7 @@ static const llvm::StringMap<BinaryFn> binaryMap = {
     {"arith.ori", BinaryFn::vor},
     {"arith.maximumf", BinaryFn::maxf},
     {"arith.minimumf", BinaryFn::minf},
-    {"arith.xori", BinaryFn::vxor}
-};
+    {"arith.xori", BinaryFn::vxor}};
 } // namespace mlir::hfusion
 
 template <typename T>
@@ -125,8 +125,7 @@ static std::optional<Attribute> getFnAttr(const llvm::StringMap<T> &map,
   return AttrTy::get(ctx, kind.value());
 }
 
-template <typename T>
-static bool isConstantEqual(Value oper, T cstValue) {
+template <typename T> static bool isConstantEqual(Value oper, T cstValue) {
   if (auto cstOp = oper.getDefiningOp<arith::ConstantOp>()) {
     if (auto floatAttr = dyn_cast<FloatAttr>(cstOp.getValue())) {
       const double epsilon = 1e-9;
@@ -296,4 +295,51 @@ void ConvertGenericToNamedOp::runOnOperation() {
 
 std::unique_ptr<Pass> mlir::hfusion::createConvertGenericToNamedOpPass() {
   return std::make_unique<ConvertGenericToNamedOp>();
+}
+
+LogicalResult
+mlir::hfusion::normalizeNamedElementwiseForScalarInlining(func::FuncOp func) {
+  SmallVector<linalg::LinalgOp> operations;
+  func.walk([&](linalg::LinalgOp op) {
+    if (op->getName().getDialectNamespace() != "linalg" ||
+        isa<linalg::GenericOp, linalg::MapOp, linalg::ElemwiseBinaryOp,
+            linalg::ElemwiseUnaryOp, hfusion::ElemwiseBinaryOp,
+            hfusion::ElemwiseUnaryOp>(op) ||
+        !op.hasPureTensorSemantics() || !linalg::isElementwise(op))
+      return;
+    Block &body = op->getRegion(0).front();
+    // Fill and dimension-changing operations keep their original
+    // representation. Only a single scalar computation followed by its yield is
+    // normalized.
+    if (std::distance(body.begin(), body.end()) != 2 ||
+        !isa<linalg::YieldOp>(body.back()))
+      return;
+    StringRef computation = body.front().getName().getStringRef();
+    if (!linalg::unaryMap.contains(computation) &&
+        !linalg::binaryMap.contains(computation) &&
+        !hfusion::unaryMap.contains(computation) &&
+        !hfusion::binaryMap.contains(computation))
+      return;
+    operations.push_back(op);
+  });
+  if (operations.empty())
+    return success();
+  IRRewriter rewriter(func.getContext());
+  SmallVector<Operation *> generalized;
+  for (linalg::LinalgOp op : operations) {
+    rewriter.setInsertionPoint(op);
+    auto generic = linalg::generalizeNamedOp(rewriter, op);
+    if (failed(generic))
+      return failure();
+    generalized.push_back(generic->getOperation());
+  }
+  RewritePatternSet patterns(func.getContext());
+  patterns.add<ConvertElemwiseLinalgGenericOps>(func.getContext());
+  // The converter's precondition is established only for the single-operation
+  // bodies just generalized above. Existing generic producers and consumers may
+  // contain arbitrary computations; do not enqueue them through use-def edges.
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.fold = false;
+  return applyOpPatternsGreedily(generalized, std::move(patterns), config);
 }

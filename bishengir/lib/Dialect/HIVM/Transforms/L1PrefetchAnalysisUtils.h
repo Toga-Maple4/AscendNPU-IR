@@ -354,6 +354,16 @@ inline StringRef stagingEffectsFailure(func::FuncOp func, KernelLayout &layout,
   return accountedEffectsFailure(func, layout, inventory, accounted);
 }
 
+// These padding values are already available before input delivery. Other
+// values retain the existing AIV reconstruction path; they are never cloned
+// merely to initialize an early-acquisition buffer.
+inline bool canInitializePaddingBeforeDelivery(Value value) {
+  if (value.getDefiningOp<arith::ConstantOp>())
+    return true;
+  auto argument = dyn_cast<BlockArgument>(value);
+  return argument && isa<func::FuncOp>(argument.getOwner()->getParentOp());
+}
+
 inline bool initializationPrecedesRead(Operation *fill, memref::CopyOp copy,
                                        bufferization::ToTensorOp tensor) {
   return fill && tensor && fill->getBlock() == copy->getBlock() &&

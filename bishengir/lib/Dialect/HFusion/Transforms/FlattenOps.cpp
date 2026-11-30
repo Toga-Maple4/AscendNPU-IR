@@ -112,17 +112,18 @@ void FlattenOpsPass::runOnOperation() {
       funcOp->hasAttr(hivm::TPartOfMixAttr::name) &&
       funcOp->hasAttr("program_split.transformed") &&
       !util::hasUnpropagateableCase(funcOp, this->skipScope);
-  // Whole-program New-L1 also carries reductions. Greedily flattening only
-  // their elementwise producers inserts a reshape at the reduction boundary,
-  // breaking VF fusion and materializing a full-sized UB intermediate. Keep
-  // the existing dimension-aware path for these consumers.
-  bool hasReduction = false;
+  // Whole-program New-L1 also carries reductions and broadcasts. Greedily
+  // flattening only their elementwise neighbors inserts reshapes at these
+  // dimension-sensitive boundaries, breaking ordinary VF fusion and creating
+  // a full-sized UB intermediate. Preserve the ordinary dimension-aware path.
+  bool needsDimensionAwareFusion = false;
   if (flattenSplitConsumer)
     funcOp.walk([&](linalg::LinalgOp op) {
-      hasReduction |= op.getNumReductionLoops() != 0;
+      needsDimensionAwareFusion |=
+          op.getNumReductionLoops() != 0 || isa<linalg::BroadcastOp>(op);
     });
   if (this->flattenMode == FlattenMode::Greedy ||
-      (flattenSplitConsumer && !hasReduction)) {
+      (flattenSplitConsumer && !needsDimensionAwareFusion)) {
     RewritePatternSet patterns(&getContext());
     populateFlattenOpsPattern(patterns);
     if (failed(applyPatternsGreedily(funcOp, std::move(patterns))))

@@ -443,13 +443,22 @@ LogicalResult checkPaddingReconstruction(func::FuncOp func,
     for (OpFoldResult size : dst.getMixedSizes())
       if (auto value = dyn_cast<Value>(size); value && !available(value))
         return handoffFailure(reason, "program_padding_unavailable_dependency");
+    for (OpFoldResult offset : dst.getMixedOffsets())
+      if (auto value = dyn_cast<Value>(offset); value && !available(value))
+        return handoffFailure(reason, "program_padding_unavailable_dependency");
     // A computed padding scalar may depend on earlier AIV work or side-input
     // loads. Do not clone that computation ahead of delivery. Keep the existing
     // reconstruction in that case; constants and entry arguments are already
     // available for initializing the original buffer before delivery.
     Value pad = padding.fill.getInputs().front();
     padding.sameBuffer =
-        isa<BlockArgument>(pad) || pad.getDefiningOp<arith::ConstantOp>();
+        hivm::l1prefetch::canInitializePaddingBeforeDelivery(pad);
+    if (!padding.sameBuffer &&
+        llvm::any_of(dst.getMixedOffsets(), [](OpFoldResult offset) {
+          return getConstantIntValue(offset) != std::optional<int64_t>(0);
+        }))
+      return handoffFailure(
+          reason, "program_computed_padding_offset_reconstruction_unsupported");
     selection.preservedPadding.push_back(padding);
   }
   return success();
@@ -933,6 +942,14 @@ LogicalResult normalizeProgramLoop(func::FuncOp func, Selection selection) {
   auto ancestor = dyn_cast<scf::ForOp>(loop->getParentOp());
   if (ancestor && !hivm::l1prefetch::canExposeProgramInnerLoop(ancestor, loop))
     return func.emitError("L1 pipeline error: ancestor prefix proof was lost");
+  // The same verified entry reads feed loop bounds and selected addresses.
+  // Materialization reproduces them under each valid logical-program domain;
+  // this marker conveys storage stability, never speculation permission.
+  func.walk([&](memref::LoadOp load) {
+    if (load->hasAttr("l1_prefetch_ps.stable_read"))
+      load->setAttr("program_split.stable_read",
+                    UnitAttr::get(func.getContext()));
+  });
   IRRewriter b(func.getContext());
   Location loc = loop.getLoc();
 
@@ -1099,8 +1116,13 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
       // PadNull does not initialize the rest of the allocation; the original
       // fill remains responsible for those values.
       auto sourceType = cast<MemRefType>(copy.getSource().getType());
-      if (sourceType.hasStaticShape() &&
-          sourceType.getShape() != selection.tile.getShape())
+      bool retainDestinationOffset =
+          dst && llvm::any_of(dst.getMixedOffsets(), [](OpFoldResult offset) {
+            return getConstantIntValue(offset) != std::optional<int64_t>(0);
+          });
+      if (retainDestinationOffset ||
+          (sourceType.hasStaticShape() &&
+           sourceType.getShape() != selection.tile.getShape()))
         destination = b.clone(*dst, mapping)->getResult(0);
       auto load = b.create<hivm::LoadOp>(
           loc, TypeRange{}, mapping.lookupOrDefault(copy.getSource()),

@@ -41,7 +41,8 @@ inline bool programAddress(Value value, func::FuncOp func, KernelLayout &layout,
 // row IV and pure arithmetic in the same row-loop execution domain.
 // Loop-carried tensor accumulators are deliberately not roots.
 inline bool programLoopAddress(Value value, func::FuncOp func,
-                               KernelLayout &layout, scf::ForOp loop) {
+                               KernelLayout &layout, scf::ForOp loop,
+                               ArrayRef<Operation *> stableReads = {}) {
   SmallVector<Value> roots{loop.getInductionVar()};
   auto ancestor = dyn_cast<scf::ForOp>(loop->getParentOp());
   if (ancestor)
@@ -60,12 +61,13 @@ inline bool programLoopAddress(Value value, func::FuncOp func,
   SmallVector<Block *> invariantBlocks(preserved);
   invariantBlocks.push_back(loop.getBody());
   DependencyProof invariantProof(func.getOperation(), invariantRoots,
-                                 invariantBlocks);
+                                 invariantBlocks, nullptr, stableReads);
   invariantProof.allowScalarConditionals();
   for (auto induction : scalarInductions(loop, invariantProof))
     roots.push_back(induction.argument);
   preserved.push_back(loop.getBody());
-  DependencyProof proof(func.getOperation(), roots, preserved);
+  DependencyProof proof(func.getOperation(), roots, preserved, nullptr,
+                        stableReads);
   proof.allowScalarConditionals();
   return proof.check(value);
 }
@@ -98,18 +100,19 @@ inline bool dependsOnProgramSchedule(Value value, KernelLayout &layout) {
   return false;
 }
 
-inline LogicalResult proveProgramLoopTripSpan(scf::ForOp loop,
-                                              KernelLayout &layout,
-                                              std::string &reason) {
+inline LogicalResult
+proveProgramLoopTripSpan(scf::ForOp loop, KernelLayout &layout,
+                         std::string &reason,
+                         ArrayRef<Operation *> stableReads = {}) {
   // Each valid adjacent peer evaluates its original bounds. If they differ,
   // materialization derives exact i64 trip counts and balances their maximum;
   // no symbolic span, sign or translated-bound equivalence is assumed.
   if (!programAddress(loop.getLowerBound(),
-                      loop->getParentOfType<func::FuncOp>(), layout, {},
-                      true) ||
+                      loop->getParentOfType<func::FuncOp>(), layout,
+                      stableReads, true) ||
       !programAddress(loop.getUpperBound(),
-                      loop->getParentOfType<func::FuncOp>(), layout, {},
-                      true)) {
+                      loop->getParentOfType<func::FuncOp>(), layout,
+                      stableReads, true)) {
     reason = "program_loop_unreproducible_execution_domain";
     return failure();
   }
@@ -226,6 +229,13 @@ inline std::optional<int64_t> programExtentLowerBound(OpFoldResult extent) {
   if (auto constant = getConstantIntValue(extent))
     return constant;
   Value value = cast<Value>(extent);
+  // A5 index arithmetic is 64-bit. Sign extension of an i32 (or narrower)
+  // integer preserves a proved nonnegative bound; no narrowing cast is used.
+  if (auto cast = value.getDefiningOp<arith::IndexCastOp>()) {
+    auto source = dyn_cast<IntegerType>(cast.getIn().getType());
+    if (source && source.getWidth() <= 32)
+      return programExtentLowerBound(cast.getIn());
+  }
   if (auto op = value.getDefiningOp<arith::MaxSIOp>()) {
     auto lhs = programExtentLowerBound(op.getLhs());
     auto rhs = programExtentLowerBound(op.getRhs());
@@ -266,6 +276,57 @@ inline bool boundedProgramExtent(OpFoldResult extent, int64_t limit,
   auto sub = value.getDefiningOp<arith::SubIOp>();
   Value bound = tileExtentBound(value);
   return sub && bound && boundedTileExtent(value, sub.getRhs(), bound, limit);
+}
+
+// Prove containment of the original destination rectangle, not a new range
+// assumption on its logical program ID. A bounded suffix [offset, end) is
+// contained when 0 <= offset <= end <= limit and size is exactly end-offset.
+// Keep the original offset/size SSA for materialization and AIV padding.
+inline bool zeroProgramOffset(OpFoldResult offset) {
+  return programExtentLowerBound(offset) == std::optional<int64_t>(0) &&
+         programExtentUpperBound(offset) == std::optional<int64_t>(0);
+}
+
+inline bool boundedProgramDestination(OpFoldResult size, OpFoldResult offset,
+                                      int64_t limit,
+                                      AddressEquivalence &equivalence) {
+  if (auto literalOffset = getConstantIntValue(offset))
+    if (auto literalSize = getConstantIntValue(size))
+      return *literalOffset >= 0 && *literalOffset <= limit &&
+             *literalSize >= 0 && *literalSize <= limit - *literalOffset;
+  if (zeroProgramOffset(offset) && boundedProgramExtent(size, limit, true))
+    return true;
+  auto sizeValue = dyn_cast<Value>(size);
+  auto offsetValue = dyn_cast<Value>(offset);
+  auto difference =
+      sizeValue ? sizeValue.getDefiningOp<arith::SubIOp>() : arith::SubIOp();
+  if (!difference || !offsetValue ||
+      !equivalence.equal(difference.getRhs(), offsetValue))
+    return false;
+  Value end = difference.getLhs();
+  auto lower = programExtentLowerBound(end);
+  auto upper = programExtentUpperBound(end);
+  auto offsetLower = programExtentLowerBound(offset);
+  if (!lower || !upper || !offsetLower || *lower < 0 || *upper > limit ||
+      *offsetLower < 0)
+    return false;
+  // min(x,end) establishes offset<=end without making any claim about x's
+  // maximum. The nonnegative offset premise above is independently proved.
+  auto minimum = offsetValue.getDefiningOp<arith::MinSIOp>();
+  return equivalence.equal(offsetValue, end) ||
+         (minimum && (equivalence.equal(minimum.getLhs(), end) ||
+                      equivalence.equal(minimum.getRhs(), end)));
+}
+
+// A shifted contiguous origin must retain the hardware's 32-byte alignment.
+// Dynamic column origins remain unsupported; do not infer alignment from an
+// empty transfer, whose intrinsic encoding is a separate hardware obligation.
+inline bool alignedProgramDestination(OpFoldResult offset,
+                                      unsigned elementBits) {
+  if (zeroProgramOffset(offset))
+    return true;
+  auto literal = getConstantIntValue(offset);
+  return literal && *literal >= 0 && *literal % (256 / elementBits) == 0;
 }
 
 inline bool initializesPartialRectangle(Value condition,
@@ -348,7 +409,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     if (load->getParentOp() == func && stableReadProof.contains(load))
       stableReads.push_back(load);
   auto address = [&](Value value) {
-    return loop ? programLoopAddress(value, func, layout, loop)
+    return loop ? programLoopAddress(value, func, layout, loop, stableReads)
                 : programAddress(value, func, layout, stableReads);
   };
   SmallVector<Value> outputs;
@@ -410,9 +471,15 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
                      .getDefiningOp<memref::AllocOp>();
     if (!base || !inPayload(copy) || base.getStaticSizes() != tile.getShape() ||
-        base.getOffsets().size() != 1 || !address(base.getOffsets().front()) ||
+        base.getMixedOffsets().size() != 1 ||
         cast<MemRefType>(base.getType()).getElementType() !=
             tile.getElementType())
+      return "program_unmodelled_access_dependency";
+    // A literal descriptor offset needs no SSA reproduction. Dynamic offsets
+    // retain the same execution-domain/address proof; neither spelling implies
+    // ownership or allows moving a read across a conflicting write.
+    if (auto offset = dyn_cast<Value>(base.getMixedOffsets().front());
+        offset && !address(offset))
       return "program_unmodelled_access_dependency";
     auto strides = base.getMixedStrides();
     if (strides.size() != unsigned(tile.getRank()) ||
@@ -445,14 +512,28 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
         (sizes.size() != unsigned(tile.getRank()) ||
          sizes != dst.getMixedSizes() ||
          src.getStaticOffsets() != ArrayRef<int64_t>(zeroOffsets) ||
-         dst.getStaticOffsets() != ArrayRef<int64_t>(zeroOffsets) ||
          src.getStaticStrides() != ArrayRef<int64_t>(unitStrides) ||
          dst.getStaticStrides() != ArrayRef<int64_t>(unitStrides)))
       return "program_unproved_live_rectangle";
-    for (unsigned dim = 0; dim < sizes.size(); ++dim)
-      if (!boundedProgramExtent(sizes[dim], tile.getDimSize(dim),
-                                loop || tile.getRank() > 2))
+    bool interiorDestination = false;
+    for (unsigned dim = 0; dim < sizes.size(); ++dim) {
+      OpFoldResult offset = fullOverwrite
+                                ? OpFoldResult(IntegerAttr::get(
+                                      IndexType::get(func.getContext()), 0))
+                                : dst.getMixedOffsets()[dim];
+      if (!boundedProgramDestination(sizes[dim], offset, tile.getDimSize(dim),
+                                     equivalence))
         return "program_unproved_live_rectangle";
+      // The existing ND transfer rounds the contiguous width to 32 bytes.
+      // Prove an aligned column origin. Leading offsets use the
+      // allocation strides; the bounded end keeps tail repair inside the row.
+      if (dim + 1 == sizes.size() &&
+          !alignedProgramDestination(offset, tile.getElementTypeBitWidth()))
+        return "program_unsupported_transfer_alignment";
+      interiorDestination |= !zeroProgramOffset(offset);
+      if (auto value = dyn_cast<Value>(offset); value && !address(value))
+        return "program_unmodelled_access_dependency";
+    }
     Value live = dyn_cast<Value>(sizes[0]);
     for (OpFoldResult size : sizes)
       if (auto value = dyn_cast<Value>(size))
@@ -462,6 +543,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       return "unproved_pointer_overlap";
     bufferization::ToTensorOp tensor;
     scf::IfOp fillGuard;
+    linalg::FillOp paddingFill;
     Operation *initialization = nullptr;
     for (Operation *user : alloc->getUsers()) {
       if (auto t = dyn_cast<bufferization::ToTensorOp>(user)) {
@@ -469,6 +551,7 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
           return "program_escaping_selected_storage";
         tensor = t;
       } else if (auto fill = dyn_cast<linalg::FillOp>(user)) {
+        paddingFill = fill;
         auto guard = dyn_cast<scf::IfOp>(fill->getParentOp());
         if (initialization || fill.getInputs().size() != 1 ||
             fill.getOutputs().size() != 1 || fill.getOutputs().front() != alloc)
@@ -510,13 +593,24 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     // preserve its padding; no runtime divisibility premise or assumed pad
     // value replaces that obligation.
     if (!fullOverwrite &&
-        (loop || tile.getRank() > 2 ||
+        (loop || interiorDestination || tile.getRank() > 2 ||
          getConstantIntValue(sizes.back()) !=
              tile.getDimSize(tile.getRank() - 1) ||
          !live || !hasUnobservableRowPadding(tensor, live, func))) {
       if (fillGuard && !initializesPartialRectangle(fillGuard.getCondition(),
                                                     sizes, tile, equivalence))
         return "program_unproved_padding";
+      // Computed padding is reconstructed after delivery, using a zero-origin
+      // temporary and the original live extent. That path does not transport
+      // destination offsets, and without a same-buffer fill materialization
+      // may deliver full columns. Do not publish an interior plan it cannot
+      // realize; constants and entry padding arguments use the original buffer.
+      if (!canInitializePaddingBeforeDelivery(
+              paddingFill.getInputs().front()) &&
+          llvm::any_of(dst.getMixedOffsets(), [](OpFoldResult offset) {
+            return getConstantIntValue(offset) != std::optional<int64_t>(0);
+          }))
+        return "program_computed_padding_offset_reconstruction_unsupported";
       preservePadding.push_back(copy);
     }
     if (initialization)
@@ -587,18 +681,18 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       if (isa<gpu::BarrierOp, hfusion::BarrierOp>(op))
         accounted.insert(op);
     });
-  if (loop)
-    func.walk([&](Operation *op) {
-      // AllocTensorOp's contract guarantees a new, nonaliasing local buffer;
-      // its optional copy reads a tensor value. This retained allocation has
-      // no external writer and is not authorized for movement or cloning.
-      if (isa<bufferization::AllocTensorOp>(op) ||
-          isRetainedReadOnlyTensorInput(op, [&](Value value) {
-            Value root = storageRoot(value);
-            return layout.isPublic(root) && !llvm::is_contained(outputs, root);
-          }))
-        accounted.insert(op);
-    });
+  func.walk([&](Operation *op) {
+    // AllocTensorOp's contract guarantees a new, nonaliasing local buffer;
+    // its optional copy reads a tensor value. Whole-program and loop staging
+    // both retain this allocation in the original AIV computation; it is not
+    // an early-address root and grants no permission to move tensor work.
+    if (isa<bufferization::AllocTensorOp>(op) ||
+        (loop && isRetainedReadOnlyTensorInput(op, [&](Value value) {
+           Value root = storageRoot(value);
+           return layout.isPublic(root) && !llvm::is_contained(outputs, root);
+         })))
+      accounted.insert(op);
+  });
   if (auto reason = accountedEffectsFailure(func, layout, inventory, accounted);
       !reason.empty())
     return ("program_" + reason).str();
@@ -613,7 +707,8 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     if (!getConstantIntValue(loopStep) || *getConstantIntValue(loopStep) <= 0)
       return "program_loop_unsupported_step";
     std::string domainReason;
-    if (failed(proveProgramLoopTripSpan(loop, layout, domainReason)))
+    if (failed(
+            proveProgramLoopTripSpan(loop, layout, domainReason, stableReads)))
       return domainReason;
   }
   if (failed(publishAcceptedFacts(

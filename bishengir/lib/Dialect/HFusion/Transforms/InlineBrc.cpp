@@ -65,7 +65,7 @@ static bool isInlinableOp(Operation *op) {
          isa<hfusion::ElemwiseUnaryOp>(op) ||
          (isRegBasedArch && isa<hfusion::CompareOp>(op)) ||
          (isa<hfusion::SelectOp, linalg::SelectOp>(op) &&
-           (isRegBasedArch || !isBitwiseSelect(op)));
+          (isRegBasedArch || !isBitwiseSelect(op)));
 }
 
 // TODO : add platform information
@@ -98,7 +98,8 @@ static void findUsersToInline(Value src, DenseSet<OpOperand *> &usesToInline,
     ModuleOp mod = user->getParentOfType<ModuleOp>();
     // If user is select and src is select mask, pass
     if ((!mod || !hacc::utils::isRegBasedArch(mod)) &&
-      isa<hfusion::SelectOp, linalg::SelectOp>(user) && user->getOperand(0) == src)
+        isa<hfusion::SelectOp, linalg::SelectOp>(user) &&
+        user->getOperand(0) == src)
       continue;
     if (canInlineBrc(user, &use, isInlineScalar)) {
       usesToInline.insert(&use);
@@ -191,6 +192,14 @@ struct HFusionInlineBrcPass
     : public impl::HFusionInlineBrcBase<HFusionInlineBrcPass> {
 public:
   void runOnOperation() override {
+    // Ordinary vector preprocessing exposes scalar operands through the
+    // generic-to-named conversion. The MIX path can retain named add/mul/etc.,
+    // hiding those operands from this existing inliner and materializing full
+    // broadcast tiles. Restore that preparation only for New-L1 consumers;
+    // leave ordinary MIX fusion policy unchanged.
+    if (getOperation()->hasAttr("program_split.transformed") &&
+        failed(normalizeNamedElementwiseForScalarInlining(getOperation())))
+      return signalPassFailure();
     RewritePatternSet patterns(&getContext());
     patterns.add<InlineBroadcastOpWithScalarInput>(patterns.getContext());
     patterns.add<InlineFillOpWithScalarInput>(patterns.getContext());
