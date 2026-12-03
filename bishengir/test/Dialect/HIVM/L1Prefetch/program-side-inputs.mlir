@@ -7,25 +7,31 @@
 // RUN: sed 's/^    %20 = arith.cmpi slt, %17,/%equiv = arith.addi %17, %c0 : index\n    %20 = arith.cmpi slt, %equiv,/' %s | bishengir-opt --l1-prefetch-analyze --l1-prefetch-normalize | FileCheck %s
 // RUN: sed 's/^    %20 = arith.cmpi slt, %17,/%wrong = arith.addi %17, %c8 : index\n    %20 = arith.cmpi slt, %wrong,/' %s | bishengir-opt --l1-prefetch-analyze | FileCheck %s --check-prefix=PADDING
 // NOALIAS: l1_prefetch_ps.reject_reason = "missing_pointer_noalias_contract"
-// SIDEALIAS: l1_prefetch_ps.reject_reason = "program_unmodelled_side_input"
+// SIDEALIAS: l1_prefetch_ps.reject_reason = "unproved_pointer_overlap"
 // PADDING: l1_prefetch_ps.reject_reason = "program_unproved_padding"
-// The main tile is staged; weight/bias copies and all original stores remain.
-// Preserve the original conditional initialization before the staged load.
-// Do not rebuild the input tensor with extract/insert_slice.
+// X, W and B are all staged with their own geometry (8x2048 plus two 1x2048
+// vectors). Preserve the original conditional initialization before the staged
+// loads. Do not rebuild input tensors with extract/insert_slice.
 // CHECK: program_split.launch = {
-// CHECK-SAME: input_args = array<i32: 2>
+// CHECK-SAME: input_args = array<i32: 2, 4, 5>
+// CHECK-SAME: input_element_bits = array<i32: 32, 32, 32>
+// CHECK-SAME: input_tile_cols = array<i64: 2048, 2048, 2048>
+// CHECK-SAME: input_tile_rows = array<i64: 8, 1, 1>
 // CHECK-SAME: output_arg = 3 : i32
+// CHECK-SAME: program_tile = 1 : i32
 // CHECK: scf.if
 // CHECK: linalg.fill {{.*}}outs({{.*}} : memref<8x2048xf32>)
 // CHECK: hivm.hir.load
 // CHECK-SAME: program_split.preserve_padding
-// CHECK: bufferization.to_tensor
 // CHECK-NOT: tensor.insert_slice
 // CHECK: linalg.reduce
 // CHECK: bufferization.materialize_in_destination
 // CHECK: bufferization.materialize_in_destination
-// CHECK: memref.copy
-// CHECK: memref.copy
+// CHECK: hivm.hir.load
+// CHECK-SAME: program_split.preserve_padding
+// CHECK: hivm.hir.load
+// CHECK-SAME: program_split.preserve_padding
+// CHECK-NOT: memref.copy
 // CHECK: bufferization.materialize_in_destination
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.insertionOptimization} {
   func.func @_weighted_layer_norm_fwd(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf32> {tt.tensor_kind = 0 : i32}, %arg3: memref<?xf32> {tt.tensor_kind = 1 : i32}, %arg4: memref<?xf32> {tt.tensor_kind = 0 : i32}, %arg5: memref<?xf32> {tt.tensor_kind = 0 : i32}, %arg6: memref<?xf32> {tt.tensor_kind = 1 : i32}, %arg7: memref<?xf32> {tt.tensor_kind = 1 : i32}, %arg8: i32, %arg9: i32, %arg10: f32, %arg11: i32, %arg12: i32, %arg13: i32, %arg14: i32, %arg15: i32, %arg16: i32, %arg17: i32, %arg18: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, ascend.memory.pointer_args_noalias, global_kernel = "local", mix_mode = "aiv", parallel_mode = "simd"} {

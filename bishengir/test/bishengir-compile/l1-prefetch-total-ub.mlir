@@ -1,4 +1,5 @@
-// The selected 64 KiB input has two slots (128 KiB), which fit in 248 KiB UB.
+// The selected 64 KiB, 8 KiB and 8 KiB inputs each have two slots;
+// their 160 KiB total fits in 248 KiB UB.
 // The *whole* ordinary plan fails at 256.094 KiB. A real multibuffered selected
 // input and that structured failure admit a trial; the final planner proves fit.
 // The source is the unchanged original weighted LayerNorm forward row294 input.
@@ -14,15 +15,15 @@
 // RUN: FileCheck %s --check-prefix=READERS < %t.equivalent.log
 // PROOF: hivm.memory_failure = {capacity_bits = 2031616 : i64, required_bits = 2097920 : i64, space = "UB"}
 // PROOF: kind = "proven_ub_capacity_failure", lower_bound_bits = 1048576 : i64
-// PROOF-SAME: slots = array<i32: 2>
+// PROOF-SAME: slots = array<i32: 2, 2, 2>
 // PROOF-SAME: ub_capacity_bits = 2031616 : i64, ub_required_bits = 2097920 : i64
 // PROOF: trying New-L1 after UB failure and confirmed selected-input multibuffering
-// PROOF: program_split.memory_result = {aligned_slot_bits = array<i64: 524288>, capacity_bits = 2031616 : i64, kind = "ordinary_plan_succeeded", lower_bound_bits = 524288 : i64
-// PROOF-SAME: slots = array<i32: 1>
+// PROOF: program_split.memory_result = {aligned_slot_bits = array<i64: 524288, 65536, 65536>, capacity_bits = 2031616 : i64, kind = "ordinary_plan_succeeded", lower_bound_bits = 655360 : i64
+// PROOF-SAME: slots = array<i32: 1, 1, 1>
 // READERS: IR Dump After L1PrefetchMaterialize
-// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0>
-// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0>
-// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0>
+// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0, 1, 2>
+// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0, 1, 2>
+// READERS: hivm.hir.store{{.*}}hivm.sync_memory_read_ids = array<i32: 0, 1, 2>
 // SPLIT: "kind":"split_mix_half_grid"
 // SPLIT-SAME: "kind":"program_tiles"
 // ORDINARY: "kind":"ordinary"

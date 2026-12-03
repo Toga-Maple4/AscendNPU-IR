@@ -1,0 +1,2 @@
+// Unsupported per-input DMA layout does not reject other eligible inputs.
+// RUN: python3 %S/Inputs/check_transfer_side_inputs.py %S/program-independent-input-geometry.mlir bishengir-opt

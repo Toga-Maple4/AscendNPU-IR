@@ -329,6 +329,28 @@ inline bool alignedProgramDestination(OpFoldResult offset,
   return literal && *literal >= 0 && *literal % (256 / elementBits) == 0;
 }
 
+// A copy can remain an ordinary AIV side input when the L1 DMA cannot express
+// its layout. This is selection eligibility, not permission to ignore effects:
+// the retained-side-input proof below still checks its storage and every
+// writer.
+inline StringRef programTransferLayoutFailure(memref::CopyOp copy,
+                                              MemRefType tile) {
+  auto source = accessView(copy.getSource());
+  if (!source)
+    return "program_unmodelled_access_dependency";
+  auto strides = source.getMixedStrides();
+  if (strides.size() != unsigned(tile.getRank()) ||
+      getConstantIntValue(strides.back()) != 1)
+    return "program_unsupported_transfer_layout";
+  // ND delivery rounds the contiguous width to 32 bytes; an interior origin
+  // must preserve that alignment. Bounds are proved for selected copies below.
+  if (auto target = copy.getTarget().getDefiningOp<memref::SubViewOp>())
+    if (!alignedProgramDestination(target.getMixedOffsets().back(),
+                                   tile.getElementTypeBitWidth()))
+      return "program_unsupported_transfer_alignment";
+  return "";
+}
+
 inline bool initializesPartialRectangle(Value condition,
                                         ArrayRef<OpFoldResult> sizes,
                                         MemRefType tile,
@@ -420,41 +442,76 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
     outputs.push_back(storageRoot(store.getDest()));
   }
   SmallVector<memref::CopyOp> selected;
-  MemRefType tile;
+  SmallVector<MemRefType> inputTiles;
+  auto transportTile = [](MemRefType type) -> MemRefType {
+    return type.getRank() == 1
+               ? MemRefType::get({1, type.getDimSize(0)}, type.getElementType())
+               : type;
+  };
+  bool unsupportedTile = false;
+  StringRef unsupportedTransfer;
   for (auto copy : inventory.copies) {
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
     auto alloc = (dst ? Value(dst.getSource()) : Value(copy.getTarget()))
                      .getDefiningOp<memref::AllocOp>();
-    // Complete ordinary-order programs may contain in-place side inputs.
-    // Only read-only sources may be selected for early AIC acquisition.
+    // A selected source is read-only across the original program. In-place
+    // copies retain their original AIV execution and the side-input proof.
     if (loop && llvm::is_contained(outputs, storageRoot(copy.getSource())))
       continue;
-    if (!alloc || !inPayload(copy) ||
-        (alloc.getType().getRank() < 2 &&
-         !(loop && alloc.getType().getRank() == 1)))
+    if (!alloc || !inPayload(copy) || alloc.getType().getRank() < 1)
       continue;
-    if (!tile)
-      tile = alloc.getType();
-    if (alloc.getType() == tile)
-      selected.push_back(copy);
+    auto type = alloc.getType();
+    // Test the existing DMA geometry requirements independently for each
+    // allocation. Other copies remain ordinary side inputs, whose storage and
+    // effects are checked below. A representative tile is serialization data,
+    // not an eligibility template for the other inputs.
+    if (!type.getLayout().isIdentity() || type.getMemorySpace() ||
+        !validTile(transportTile(type), 1)) {
+      unsupportedTile = true;
+      continue;
+    }
+    if (auto reason = programTransferLayoutFailure(copy, type);
+        !reason.empty()) {
+      if (unsupportedTransfer.empty())
+        unsupportedTransfer = reason;
+      continue;
+    }
+    selected.push_back(copy);
   }
-  if (loop && selected.empty())
-    return "program_no_readonly_selected_input";
-  if (!loop && tile && tile.getRank() > 2)
-    return "program_unproved_inter_program_write_partition";
-  auto transportTile =
-      tile && tile.getRank() == 1
-          ? MemRefType::get({1, tile.getDimSize(0)}, tile.getElementType())
-          : tile;
-  if (!validTile(transportTile, selected.size()))
-    return "program_unsupported_selected_tile";
+  if (selected.empty() && !unsupportedTransfer.empty())
+    return unsupportedTransfer.str();
+  if (selected.empty())
+    return unsupportedTile ? "program_unsupported_selected_tile"
+                           : "program_no_readonly_selected_input";
+  // deriveAccessRoles validates public roots and orders roles by ABI argument.
+  // Give the representative tile the same stable order before deriving it.
+  for (auto copy : selected) {
+    auto view = accessView(copy.getSource());
+    if (!view || !layout.isPublic(view.getSource()))
+      return "program_unmodelled_access_dependency";
+  }
+  llvm::sort(selected, [&](memref::CopyOp a, memref::CopyOp b) {
+    return cast<BlockArgument>(accessView(a.getSource()).getSource())
+               .getArgNumber() <
+           cast<BlockArgument>(accessView(b.getSource()).getSource())
+               .getArgNumber();
+  });
+  for (auto copy : selected) {
+    auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+    auto type = cast<MemRefType>(
+        (dst ? Value(dst.getSource()) : copy.getTarget()).getType());
+    if (!loop && type.getRank() > 2)
+      return "program_unproved_inter_program_write_partition";
+    inputTiles.push_back(type);
+  }
+  MemRefType tile = inputTiles.front();
   AccessRoles roles;
   // The singular contract output is representative: collectSelection also
   // chooses the last store. Aliasing and completion account for ALL stores.
   auto reason = deriveAccessRoles(
       func, layout,
       loop ? AccessSchedule::ProgramLoop : AccessSchedule::Program, selected,
-      inventory.stores.back(), {}, {}, {}, tile, roles);
+      inventory.stores.back(), {}, {}, {}, tile, roles, inputTiles);
   if (!reason.empty())
     return reason;
   llvm::SmallPtrSet<Operation *, 16> accounted;
@@ -464,7 +521,10 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
   if (loop)
     for (scf::ForOp retained : inventory.loops)
       accounted.insert(retained); // The effects walk still visits every body.
-  for (auto copy : selected) {
+  for (auto [id, copy] : llvm::enumerate(selected)) {
+    // Per-input geometry: every selected copy is proved against its own
+    // allocation type, never against the first selected tile type.
+    MemRefType tile = inputTiles[id];
     auto src = copy.getSource().getDefiningOp<memref::SubViewOp>();
     auto dst = copy.getTarget().getDefiningOp<memref::SubViewOp>();
     auto base = accessView(copy.getSource());
@@ -482,9 +542,6 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
         offset && !address(offset))
       return "program_unmodelled_access_dependency";
     auto strides = base.getMixedStrides();
-    if (strides.size() != unsigned(tile.getRank()) ||
-        getConstantIntValue(strides.back()) != 1)
-      return "program_unsupported_transfer_layout";
     // Every leading stride participates in the reproduced source descriptor,
     // even though only the penultimate stride is a 2D DMA runtime role.
     for (OpFoldResult stride : strides)
@@ -524,12 +581,6 @@ inline std::string analyzeProgramInputs(func::FuncOp func, KernelLayout &layout,
       if (!boundedProgramDestination(sizes[dim], offset, tile.getDimSize(dim),
                                      equivalence))
         return "program_unproved_live_rectangle";
-      // The existing ND transfer rounds the contiguous width to 32 bytes.
-      // Prove an aligned column origin. Leading offsets use the
-      // allocation strides; the bounded end keeps tail repair inside the row.
-      if (dim + 1 == sizes.size() &&
-          !alignedProgramDestination(offset, tile.getElementTypeBitWidth()))
-        return "program_unsupported_transfer_alignment";
       interiorDestination |= !zeroProgramOffset(offset);
       if (auto value = dyn_cast<Value>(offset); value && !address(value))
         return "program_unmodelled_access_dependency";

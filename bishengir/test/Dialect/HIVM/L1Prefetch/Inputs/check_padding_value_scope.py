@@ -18,7 +18,9 @@ for name, pad, prefix, direct in [
     p = subprocess.run([opt, '--l1-prefetch-analyze', '--l1-prefetch-normalize'],
                        input=source, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
-    assert ('program_split.preserve_padding' in p.stdout) == direct, p.stdout
+    # X carries the marker only for same-buffer (entry-constant) padding.
+    # The staged W/B vectors always preserve their original initialization.
+    assert p.stdout.count('program_split.preserve_padding') == (3 if direct else 2), p.stdout
     before_reduction = p.stdout.split('linalg.reduce', 1)[0]
     assert ('tensor.insert_slice' in before_reduction) != direct, p.stdout
     if not direct:

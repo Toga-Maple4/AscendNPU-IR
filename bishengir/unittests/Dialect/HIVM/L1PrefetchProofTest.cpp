@@ -242,6 +242,35 @@ TEST_F(L1ProofTest, HandoffDiagnosticsSurviveTheDigestCheckpoint) {
   guard.erase();
   bindProof();
   EXPECT_TRUE(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
+
+  // Flat still has one common-tile contract. A differently shaped selected
+  // allocation must fail at that boundary, before interpreting its roles.
+  opBuilder.setInsertionPoint(copy);
+  auto other = opBuilder.create<memref::AllocOp>(
+      func.getLoc(), MemRefType::get({16}, builder.getF32Type()));
+  auto otherCopy =
+      opBuilder.create<memref::CopyOp>(func.getLoc(), other, other);
+  otherCopy->setAttr("l1_prefetch_ps.load", unit);
+  expectFailure("selected buffers must share a memref tile type");
+  otherCopy.erase();
+  other.erase();
+
+  // Program binds each tile to its input role before the remaining physical
+  // handoff checks. An absent source view must be diagnosed, not dereferenced.
+  func->removeAttr("l1_prefetch_ps.flat");
+  func->setAttr("l1_prefetch_ps.program", unit);
+  facts.schedule = AccessSchedule::Program;
+  facts.roles.size = {};
+  facts.roles.inputStrides.push_back(builder.getIndexAttr(8));
+  ASSERT_TRUE(succeeded(publishAcceptedFacts(func, facts)));
+  bindProof();
+  ASSERT_TRUE(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
+  Value originalSource = copy.getSource();
+  copy->setOperand(0, alloc);
+  expectFailure("selected copies must use distinct input roles in the payload");
+  copy->setOperand(0, originalSource);
+  bindProof();
+  EXPECT_TRUE(succeeded(mlir::hivm::verifyL1PrefetchPSAcceptance(func)));
 }
 
 TEST_F(L1ProofTest, PreservedPaddingPreflightChecksCloneAvailability) {

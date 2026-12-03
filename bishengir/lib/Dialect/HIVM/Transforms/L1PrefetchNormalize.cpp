@@ -91,6 +91,7 @@ struct Selection {
   arith::CmpIOp active;
   AccessSchedule schedule;
   MemRefType tile;
+  SmallVector<MemRefType> inputTiles;
   Value rowBound;
   BlockArgument flatBound;
   hivm::l1prefetch::AccessRoles roles;
@@ -205,10 +206,19 @@ LogicalResult collectSelection(func::FuncOp func, Selection &selection,
     if (auto slice = target.getDefiningOp<memref::SubViewOp>())
       target = slice.getSource();
     auto type = dyn_cast<MemRefType>(target.getType());
-    if (!type || (selection.tile && selection.tile != type))
+    // Selected inputs keep their own geometry. Types are bound to input
+    // roles after the accepted facts are decoded below.
+    if (!type || !type.hasStaticShape() || type.getMemorySpace())
+      return handoffFailure(
+          reason, "selected buffers must use static local memref types");
+    bool independentGeometry =
+        selection.schedule == AccessSchedule::Program ||
+        selection.schedule == AccessSchedule::ProgramLoop;
+    if (!independentGeometry && selection.tile && selection.tile != type)
       return handoffFailure(reason,
                             "selected buffers must share a memref tile type");
-    selection.tile = type;
+    if (!selection.tile)
+      selection.tile = type;
   }
   return success();
 }
@@ -477,6 +487,39 @@ FailureOr<Selection> readSelection(func::FuncOp func,
     return handoffFailure(reason,
                           "accepted schedule disagrees with selection markers");
   selection.roles = facts->roles;
+  if (selection.schedule == AccessSchedule::Program ||
+      selection.schedule == AccessSchedule::ProgramLoop) {
+    // Align per-input geometry with the sorted public role order used by the
+    // realization contract and the selected-input marks.
+    for (BlockArgument input : selection.roles.inputs) {
+      memref::CopyOp copy;
+      for (memref::CopyOp load : selection.loads) {
+        auto view = hivm::l1prefetch::accessView(load.getSource());
+        if (!view)
+          return handoffFailure(
+              reason,
+              "selected copies must use distinct input roles in the payload");
+        if (view.getSource() == input) {
+          if (copy)
+            return handoffFailure(reason,
+                                  "selected input role has duplicate copies");
+          copy = load;
+        }
+      }
+      if (!copy)
+        return handoffFailure(reason,
+                              "selected copies do not cover every input role");
+      Value target = copy.getTarget();
+      if (auto slice = target.getDefiningOp<memref::SubViewOp>())
+        target = slice.getSource();
+      auto type = dyn_cast<MemRefType>(target.getType());
+      if (!type || !type.hasStaticShape() || type.getMemorySpace())
+        return handoffFailure(
+            reason, "selected buffers must use static local memref types");
+      selection.inputTiles.push_back(type);
+    }
+    selection.tile = selection.inputTiles.front();
+  }
   // Physical handoff checks consume the proof; they do not recognize
   // eligibility.
   if (failed(checkLoopNesting(func, selection, reason)) ||
@@ -681,6 +724,26 @@ FailureOr<DictionaryAttr> getRealizationContract(func::FuncOp func,
     }
     setI32("element_bits", selection.tile.getElementTypeBitWidth());
   }
+  if (!selection.inputTiles.empty() &&
+      llvm::any_of(selection.inputTiles,
+                   [&](MemRefType type) { return type != selection.tile; })) {
+    // Per-input geometry for heterogeneous selected inputs. The single
+    // tile_* fields remain the first (representative) input for consumers of
+    // the uniform layout.
+    SmallVector<int64_t> inputRows, inputCols;
+    SmallVector<int32_t> inputBits;
+    for (MemRefType type : selection.inputTiles) {
+      auto inputRowsOf = transferRows(type);
+      if (failed(inputRowsOf))
+        return failure();
+      inputRows.push_back(*inputRowsOf);
+      inputCols.push_back(type.getDimSize(type.getRank() - 1));
+      inputBits.push_back(type.getElementTypeBitWidth());
+    }
+    attrs.set("input_tile_rows", builder.getDenseI64ArrayAttr(inputRows));
+    attrs.set("input_tile_cols", builder.getDenseI64ArrayAttr(inputCols));
+    attrs.set("input_element_bits", builder.getDenseI32ArrayAttr(inputBits));
+  }
   if (flat || program || programLoop || jagged) {
     auto stride = residentPairStride(func);
     if (failed(stride))
@@ -756,8 +819,14 @@ FailureOr<DictionaryAttr> mlir::hivm::getL1PrefetchPSLaunchContract(
     return failure();
   // The driver supplies the same requested-target spec that AppendDeviceSpec
   // installs before physical planning. Do not trust a stale spec in input IR.
-  auto reservation = l1prefetch::checkL1Reservation(
-      selection->tile, selection->roles.inputs.size(), targetSpec);
+  SmallVector<MemRefType> tiles;
+  if (selection->inputTiles.empty()) {
+    for (unsigned i = 0; i < selection->roles.inputs.size(); ++i)
+      tiles.push_back(selection->tile);
+  } else {
+    tiles = selection->inputTiles;
+  }
+  auto reservation = l1prefetch::checkL1Reservation(tiles, targetSpec);
   if (!reservation.succeeded()) {
     rejectReason = reservation.reason.str();
     return failure();
@@ -913,6 +982,24 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
                        selection.tile.getRank() - 1)));
   tile.set("element_bits",
            b.getI32IntegerAttr(selection.tile.getElementTypeBitWidth()));
+  if (!selection.inputTiles.empty() &&
+      llvm::any_of(selection.inputTiles,
+                   [&](MemRefType type) { return type != selection.tile; })) {
+    SmallVector<Attribute> inputTiles;
+    for (MemRefType type : selection.inputTiles) {
+      auto inputRows = transferRows(type);
+      if (failed(inputRows))
+        return failure();
+      inputTiles.push_back(b.getDictionaryAttr(
+          {b.getNamedAttr("rows", b.getI64IntegerAttr(*inputRows)),
+           b.getNamedAttr("cols", b.getI64IntegerAttr(
+                                      type.getDimSize(type.getRank() - 1))),
+           b.getNamedAttr(
+               "element_bits",
+               b.getI32IntegerAttr(type.getElementTypeBitWidth()))}));
+    }
+    guard.set("input_tiles", b.getArrayAttr(inputTiles));
+  }
   StringRef kind = selection.runtimePersistent ? "persistent_tiles"
                    : fixed                     ? "fixed_programs"
                    : program                   ? "program_tiles"
@@ -1120,9 +1207,13 @@ void normalizeFlat(func::FuncOp func, hivm::l1prefetch::KernelLayout &layout,
           dst && llvm::any_of(dst.getMixedOffsets(), [](OpFoldResult offset) {
             return getConstantIntValue(offset) != std::optional<int64_t>(0);
           });
+      Value target = copy.getTarget();
+      if (auto slice = target.getDefiningOp<memref::SubViewOp>())
+        target = slice.getSource();
+      auto tileType = cast<MemRefType>(target.getType());
       if (retainDestinationOffset ||
           (sourceType.hasStaticShape() &&
-           sourceType.getShape() != selection.tile.getShape()))
+           sourceType.getShape() != tileType.getShape()))
         destination = b.clone(*dst, mapping)->getResult(0);
       auto load = b.create<hivm::LoadOp>(
           loc, TypeRange{}, mapping.lookupOrDefault(copy.getSource()),

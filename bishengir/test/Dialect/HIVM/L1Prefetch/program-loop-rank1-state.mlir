@@ -3,13 +3,16 @@
 // RUN: bishengir-opt %s --l1-prefetch-analyze='ordinary-auto-blockify=true' --l1-prefetch-normalize | FileCheck %s
 // RUN: python3 %S/Inputs/check_program_loop_rank1.py %s bishengir-opt
 // CHECK: program_split.launch = {
-// CHECK-SAME: input_args = array<i32: 2, 3>
+// CHECK-SAME: input_args = array<i32: 2, 3, 4>
+// CHECK-SAME: input_element_bits = array<i32: 32, 32, 32>
+// CHECK-SAME: input_tile_cols = array<i64: 64, 64, 32>
+// CHECK-SAME: input_tile_rows = array<i64: 1, 1, 1>
 // CHECK-SAME: program_loop = 1 : i32
 // CHECK-SAME: tile_cols = 64 : i32, tile_rows = 1 : i32
 // CHECK: scf.for {{.*}} iter_args({{.*}}) -> (i64, i64, i64, i64, tensor<64x32xf32>)
 // CHECK: hivm.hir.load
 // CHECK: hivm.hir.load
-// CHECK: memref.copy
+// CHECK: hivm.hir.load
 // CHECK: arith.addf
 // CHECK: linalg.reduce
 // CHECK: bufferization.materialize_in_destination

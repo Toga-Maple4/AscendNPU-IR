@@ -55,9 +55,95 @@ bool isSyncOnly(scf::IfOp ifOp) {
       return false;
     sawSync = true;
   }
-  return sawSync &&
-         (!ifOp.elseBlock() ||
-          ifOp.getElseRegion().front().without_terminator().empty());
+  return sawSync && (!ifOp.elseBlock() ||
+                     ifOp.getElseRegion().front().without_terminator().empty());
+}
+
+// Balancing widens each initialization dependency to the same pair predicate.
+// Distinct input guards may have reused one solver event sequentially;
+// widening must not turn that binary event into several outstanding
+// publications. The init provenance proves these are current-iteration fills,
+// not loop-carried storage releases. Retain the last publication (after every
+// fill) and the first wait (before every delivery), using the allocated event.
+LogicalResult coalesceInitializationEndpoints(func::FuncOp func) {
+  struct Endpoint {
+    Operation *operation;
+    scf::IfOp guard;
+    DictionaryAttr identity;
+  };
+  SmallVector<Endpoint> endpoints;
+  func.walk([&](Operation *op) {
+    if (!op->hasAttr(kL1PrefetchInitDependency) ||
+        !isa<SyncBlockSetOp, SyncBlockWaitOp>(op) || op->getNumOperands())
+      return;
+    auto guard = dyn_cast<scf::IfOp>(op->getParentOp());
+    if (!guard || !guard->hasAttr(kL1PrefetchInitDependency) ||
+        !isa<scf::ForOp>(guard->getParentOp()) || guard.elseBlock() ||
+        guard.getNumResults() ||
+        std::distance(guard.getThenRegion().front().begin(),
+                      guard.getThenRegion().front().end()) != 2)
+      return;
+    NamedAttrList identity(op->getAttrs());
+    identity.erase(kL1PrefetchInitDependency);
+    endpoints.push_back({op, guard, identity.getDictionary(func.getContext())});
+  });
+  SmallVector<Operation *> erase;
+  SmallVector<bool> visited(endpoints.size(), false);
+  for (unsigned i = 0; i < endpoints.size(); ++i) {
+    if (visited[i])
+      continue;
+    auto &first = endpoints[i];
+    SmallVector<unsigned> group;
+    for (unsigned j = i; j < endpoints.size(); ++j) {
+      auto &other = endpoints[j];
+      if (first.operation->getName() == other.operation->getName() &&
+          first.identity == other.identity &&
+          first.guard->getBlock() == other.guard->getBlock() &&
+          first.guard.getCondition() == other.guard.getCondition()) {
+        group.push_back(j);
+        visited[j] = true;
+      }
+    }
+    if (group.size() < 2)
+      continue;
+    // The event must belong exclusively to this initialization group in this
+    // resident loop. A matching event used for any other dependency is not
+    // redundant merely because its numeric flag is the same.
+    bool exclusive = true;
+    auto loop = cast<scf::ForOp>(first.guard->getParentOp());
+    loop.walk([&](Operation *op) {
+      if (op->getName() != first.operation->getName())
+        return;
+      // Incidental annotations cannot make another use of this hardware
+      // channel distinct. A dynamic flag on the same channel is also unproved.
+      for (StringRef name : {"tcore_type", "tpipe", "pipe", "tsync_instr_mode"})
+        if (op->getAttr(name) != first.operation->getAttr(name))
+          return;
+      Attribute flag = op->getAttr("static_flag_id");
+      if (flag && flag != first.operation->getAttr("static_flag_id"))
+        return;
+      exclusive &= llvm::any_of(group, [&](unsigned index) {
+        return endpoints[index].operation == op;
+      });
+    });
+    if (!exclusive)
+      return loop.emitError(
+          "L1 initialization event also names another dependency");
+    unsigned keep = group.front();
+    bool publication = isa<SyncBlockSetOp>(first.operation);
+    for (unsigned index : group)
+      if (publication
+              ? endpoints[keep].guard->isBeforeInBlock(endpoints[index].guard)
+              : endpoints[index].guard->isBeforeInBlock(endpoints[keep].guard))
+        keep = index;
+    for (unsigned index : group)
+      if (index != keep)
+        erase.push_back(endpoints[index].guard);
+  }
+  // Validate all groups before deleting either endpoint's wrapper.
+  for (Operation *guard : erase)
+    guard->erase();
+  return success();
 }
 
 struct L1PrefetchBalanceSyncPass
@@ -77,7 +163,8 @@ struct L1PrefetchBalanceSyncPass
     // when neither active consumer needs initialization; both AIVs and the AIC
     // use that same predicate. Without it, retain unconditional participation.
     func.walk([&](scf::IfOp guard) {
-      if (!guard->hasAttr(kL1PrefetchInitGuard)) return;
+      if (!guard->hasAttr(kL1PrefetchInitGuard))
+        return;
       Value pairCondition;
       if (auto loop = guard->getParentOfType<scf::ForOp>())
         for (auto mark : loop.getBody()->getOps<annotation::MarkOp>())
@@ -86,19 +173,26 @@ struct L1PrefetchBalanceSyncPass
               pairCondition = value;
       SmallVector<Operation *> waits, sets;
       guard.walk([&](Operation *op) {
-        if (isa<SyncBlockWaitOp>(op)) waits.push_back(op);
-        if (isa<SyncBlockSetOp>(op)) sets.push_back(op);
+        if (isa<SyncBlockWaitOp>(op))
+          waits.push_back(op);
+        if (isa<SyncBlockSetOp>(op))
+          sets.push_back(op);
       });
       auto moveEndpoint = [&](Operation *op, Operation *anchor, bool before) {
-        op->setAttr(kL1PrefetchInitDependency, UnitAttr::get(func.getContext()));
+        op->setAttr(kL1PrefetchInitDependency,
+                    UnitAttr::get(func.getContext()));
         if (!pairCondition) {
-          if (before) op->moveBefore(anchor);
-          else op->moveAfter(anchor);
+          if (before)
+            op->moveBefore(anchor);
+          else
+            op->moveAfter(anchor);
           return op;
         }
         OpBuilder builder(anchor);
-        if (!before) builder.setInsertionPointAfter(anchor);
-        auto paired = builder.create<scf::IfOp>(guard.getLoc(), pairCondition, false);
+        if (!before)
+          builder.setInsertionPointAfter(anchor);
+        auto paired =
+            builder.create<scf::IfOp>(guard.getLoc(), pairCondition, false);
         paired->setAttr(kL1PrefetchInitDependency, builder.getUnitAttr());
         op->moveBefore(paired.getThenRegion().front().getTerminator());
         return paired.getOperation();
@@ -109,6 +203,9 @@ struct L1PrefetchBalanceSyncPass
       for (Operation *set : sets)
         after = moveEndpoint(set, after, false);
     });
+
+    if (failed(coalesceInitializationEndpoints(func)))
+      return signalPassFailure();
 
     SmallVector<scf::IfOp> syncIfs;
     func.walk([&](scf::IfOp ifOp) {
@@ -125,7 +222,8 @@ struct L1PrefetchBalanceSyncPass
       for (Operation *prev = syncIf->getPrevNode(); prev;
            prev = prev->getPrevNode()) {
         auto candidate = dyn_cast<scf::IfOp>(prev);
-        if (candidate && containsSelectedOperation(candidate, coreType.value())) {
+        if (candidate &&
+            containsSelectedOperation(candidate, coreType.value())) {
           workIf = candidate;
           break;
         }
@@ -140,7 +238,8 @@ struct L1PrefetchBalanceSyncPass
       // solver before splitting the participating cores, never inferred here.
       SmallVector<Operation *> waits;
       SmallVector<Operation *> sets;
-      for (Operation &op : syncIf.getThenRegion().front().without_terminator()) {
+      for (Operation &op :
+           syncIf.getThenRegion().front().without_terminator()) {
         if (isa<SyncBlockWaitOp>(op))
           waits.push_back(&op);
         else
@@ -181,7 +280,8 @@ struct L1PrefetchBalanceSyncPass
     });
     for (scf::IfOp workIf : guardedWork) {
       SmallVector<Operation *> waits, sets;
-      for (Operation &op : workIf.getThenRegion().front().without_terminator()) {
+      for (Operation &op :
+           workIf.getThenRegion().front().without_terminator()) {
         if (isa<SyncBlockWaitOp>(op))
           waits.push_back(&op);
         else if (isa<SyncBlockSetOp>(op))

@@ -508,10 +508,7 @@ struct L1PrefetchMaterializePass
         ++stores;
       });
     }
-    auto selectedType = dyn_cast<MemRefType>(selectedAlloc[0].getType());
-    if (!loop || !activeCondition || !stores || !selectedType ||
-        selectedType.getRank() < 1 || !selectedType.hasStaticShape() ||
-        selectedType.getMemorySpace()) {
+    if (!loop || !activeCondition || !stores) {
       func.emitError(
           "L1 pipeline error: requires matched static selected UB tiles");
       return signalPassFailure();
@@ -519,28 +516,44 @@ struct L1PrefetchMaterializePass
 
     auto target =
         hacc::utils::getNPUTargetSpec(func->getParentOfType<ModuleOp>());
+    // Selected inputs keep their own geometry. Rank-1 vectors travel as a
+    // single-row 2D transfer; rank-2 tiles keep their original rows/columns.
+    SmallVector<MemRefType> selectedTypes(inputs);
+    SmallVector<MemRefType> transferTypes(inputs);
+    SmallVector<SmallVector<int64_t>> transferShapes(inputs);
+    SmallVector<bool> flat(inputs, false);
+    for (unsigned id = 0; id < inputs; ++id) {
+      selectedTypes[id] = dyn_cast<MemRefType>(selectedAlloc[id].getType());
+      if (!selectedTypes[id] || selectedTypes[id].getRank() < 1 ||
+          !selectedTypes[id].hasStaticShape() ||
+          selectedTypes[id].getMemorySpace()) {
+        func.emitError(
+            "L1 pipeline error: requires matched static selected UB tiles");
+        return signalPassFailure();
+      }
+      flat[id] = selectedTypes[id].getRank() == 1;
+      transferShapes[id] = SmallVector<int64_t>(selectedTypes[id].getShape());
+      if (flat[id])
+        transferShapes[id].insert(transferShapes[id].begin(), 1);
+      transferTypes[id] = MemRefType::get(transferShapes[id],
+                                          selectedTypes[id].getElementType());
+      if (!l1prefetch::validTile(transferTypes[id], inputs)) {
+        func.emitError(
+            "L1 pipeline error: tile violates ND transfer descriptor "
+            "bounds or row alignment");
+        return signalPassFailure();
+      }
+    }
     auto reservation = l1prefetch::checkL1Reservation(
-        selectedType, inputs,
+        selectedTypes,
         target ? *target : hacc::HACCTargetDeviceSpecInterface());
     if (!reservation.succeeded()) {
       func.emitError("L1 pipeline error: ") << reservation.message;
       return signalPassFailure();
     }
-
-    bool flat = selectedType.getRank() == 1;
-    SmallVector<int64_t> transferShape(selectedType.getShape());
-    if (flat)
-      transferShape.insert(transferShape.begin(), 1);
-    if (!l1prefetch::validTile(
-            MemRefType::get(transferShape, selectedType.getElementType()),
-            inputs)) {
-      func.emitError("L1 pipeline error: tile violates ND transfer descriptor "
-                     "bounds or row alignment");
-      return signalPassFailure();
-    }
-    auto asTransferView = [&](OpBuilder &builder,
-                              Value value) -> FailureOr<Value> {
-      if (!flat)
+    auto asTransferView = [&](OpBuilder &builder, Value value,
+                              unsigned id) -> FailureOr<Value> {
+      if (!flat[id])
         return value;
       auto type = cast<MemRefType>(value.getType());
       SmallVector<int64_t> shape{1, type.getDimSize(0)};
@@ -631,8 +644,7 @@ struct L1PrefetchMaterializePass
     if (programLoop)
       sourceDependencies.allowScalarConditionals();
     for (unsigned id = 0; id < inputs; ++id)
-      if (selectedAlloc[id].getType() != selectedType ||
-          selectedLoads[id]->getParentOfType<scf::ForOp>() != loop ||
+      if (selectedLoads[id]->getParentOfType<scf::ForOp>() != loop ||
           selectedLoads[id]->getParentOfType<scf::IfOp>() != condition ||
           selectedLoads[id]->getParentOfType<scf::ForOp>() != loop ||
           !sourceDependencies.check(selectedLoads[id].getSrc())) {
@@ -672,16 +684,16 @@ struct L1PrefetchMaterializePass
       // retain those rows. PadNull is the normalized no-padding contract.
       auto padMode = selectedLoads[id].getPadMode();
       SmallVector<OpFoldResult> sizes;
-      for (unsigned dim = 0; dim < transferShape.size(); ++dim) {
-        OpFoldResult size = rewriter.getIndexAttr(transferShape[dim]);
-        bool column = dim + 1 == transferShape.size();
-        if ((!flat && !column && padMode &&
+      for (unsigned dim = 0; dim < transferShapes[id].size(); ++dim) {
+        OpFoldResult size = rewriter.getIndexAttr(transferShapes[id][dim]);
+        bool column = dim + 1 == transferShapes[id].size();
+        if ((!flat[id] && !column && padMode &&
              padMode->getPadmode() == PadMode::PadNull) ||
             (column && selectedFill[id]))
           size = memref::getMixedSize(rewriter, loc, selectedLoads[id].getSrc(),
-                                      flat ? 0 : dim);
+                                      flat[id] ? 0 : dim);
         boundedRows |=
-            !column && getConstantIntValue(size) != transferShape[dim];
+            !column && getConstantIntValue(size) != transferShapes[id][dim];
         sizes.push_back(size);
       }
       liveSizes.push_back(std::move(sizes));
@@ -689,14 +701,15 @@ struct L1PrefetchMaterializePass
 
     auto l1Space = AddressSpaceAttr::get(func.getContext(), AddressSpace::L1);
     auto ubSpace = AddressSpaceAttr::get(func.getContext(), AddressSpace::UB);
-    auto transferType =
-        flat ? MemRefType::get(transferShape, selectedType.getElementType())
-             : selectedType;
-    auto l1Type = MemRefType::get(transferShape, selectedType.getElementType(),
-                                  transferType.getLayout(), l1Space);
-    auto ubType =
-        MemRefType::get(selectedType.getShape(), selectedType.getElementType(),
-                        selectedType.getLayout(), ubSpace);
+    SmallVector<MemRefType> l1Types(inputs), ubTypes(inputs);
+    for (unsigned id = 0; id < inputs; ++id) {
+      l1Types[id] = MemRefType::get(transferShapes[id],
+                                    selectedTypes[id].getElementType(),
+                                    transferTypes[id].getLayout(), l1Space);
+      ubTypes[id] = MemRefType::get(selectedTypes[id].getShape(),
+                                    selectedTypes[id].getElementType(),
+                                    selectedTypes[id].getLayout(), ubSpace);
+    }
 
     rewriter.setInsertionPoint(vectorScope);
     SmallVector<SmallVector<SmallVector<Value, 2>, 2>, 2> l1Tiles(inputs);
@@ -704,7 +717,7 @@ struct L1PrefetchMaterializePass
       l1Tiles[id].resize(2);
       for (int stream = 0; stream < 2; ++stream) {
         for (int bank = 0; bank < 2; ++bank) {
-          Value tile = rewriter.create<memref::AllocOp>(loc, l1Type);
+          Value tile = rewriter.create<memref::AllocOp>(loc, l1Types[id]);
           markBufferEffects(rewriter, loc, tile);
           l1Tiles[id][stream].push_back(tile);
         }
@@ -718,13 +731,13 @@ struct L1PrefetchMaterializePass
     SmallVector<Value> ubCasts(inputs);
     SmallVector<annotation::MarkOp> replacementMark(inputs);
     for (unsigned id = 0; id < inputs; ++id) {
-      ubAlloc[id] = rewriter.create<memref::AllocOp>(loc, ubType);
+      ubAlloc[id] = rewriter.create<memref::AllocOp>(loc, ubTypes[id]);
       ubAlloc[id]->setAttrs(selectedAlloc[id]->getAttrs());
       replacementMark[id] =
           rewriter.create<annotation::MarkOp>(loc, ubAlloc[id]);
       replacementMark[id]->setAttrs(selectedMark[id]->getAttrs());
       Value ubCast = rewriter.create<memref::MemorySpaceCastOp>(
-          loc, selectedType, ubAlloc[id]);
+          loc, selectedTypes[id], ubAlloc[id]);
       ubCasts[id] = ubCast;
       selectedTensor[id]->setOperand(0, ubCast);
     }
@@ -891,19 +904,21 @@ struct L1PrefetchMaterializePass
               selectedLoads[id].getSrc(), vectorScope, mapping, builder);
           if (failed(source))
             return failure();
-          Value staging = builder.create<memref::AllocOp>(loc, transferType);
-          FailureOr<Value> transferSource = asTransferView(builder, *source);
+          Value staging =
+              builder.create<memref::AllocOp>(loc, transferTypes[id]);
+          FailureOr<Value> transferSource =
+              asTransferView(builder, *source, id);
           if (failed(transferSource))
             return failure();
           mapping.map(selectedLoads[id].getSrc(), *transferSource);
           mapping.map(selectedAlloc[id].getResult(), staging);
           if (selectedTargets[id]) {
-            SmallVector<OpFoldResult> offsets(transferShape.size(),
+            SmallVector<OpFoldResult> offsets(transferShapes[id].size(),
                                               builder.getIndexAttr(0));
-            SmallVector<OpFoldResult> strides(transferShape.size(),
+            SmallVector<OpFoldResult> strides(transferShapes[id].size(),
                                               builder.getIndexAttr(1));
             SmallVector<OpFoldResult> sizes;
-            for (unsigned dim = 0; dim < transferShape.size(); ++dim)
+            for (unsigned dim = 0; dim < transferShapes[id].size(); ++dim)
               sizes.push_back(memref::getMixedSize(builder, loc, staging, dim));
             Value liveStaging = builder.create<memref::SubViewOp>(
                 loc, staging, offsets, sizes, strides);
@@ -916,15 +931,16 @@ struct L1PrefetchMaterializePass
           // allocation/binding, but give the load an equal-shaped destination;
           // canonicalization may make a partial row count statically known.
           auto padMode = stagingLoad.getPadMode();
-          if (!flat && padMode && padMode->getPadmode() == PadMode::PadNull) {
+          if (!flat[id] && padMode &&
+              padMode->getPadmode() == PadMode::PadNull) {
             OpBuilder::InsertionGuard insertionGuard(builder);
             builder.setInsertionPoint(stagingLoad);
-            SmallVector<OpFoldResult> offsets(transferShape.size(),
+            SmallVector<OpFoldResult> offsets(transferShapes[id].size(),
                                               builder.getIndexAttr(0));
-            SmallVector<OpFoldResult> strides(transferShape.size(),
+            SmallVector<OpFoldResult> strides(transferShapes[id].size(),
                                               builder.getIndexAttr(1));
             SmallVector<OpFoldResult> sizes;
-            for (unsigned dim = 0; dim < transferShape.size(); ++dim)
+            for (unsigned dim = 0; dim < transferShapes[id].size(); ++dim)
               sizes.push_back(memref::getMixedSize(builder, loc,
                                                    stagingLoad.getSrc(), dim));
             Value liveDestination = builder.create<memref::SubViewOp>(
@@ -935,7 +951,7 @@ struct L1PrefetchMaterializePass
           stagingLoad.setTcoretypeAttr(
               TCoreTypeAttr::get(func.getContext(), TCoreType::CUBE));
           auto tensorType = RankedTensorType::get(
-              transferShape, selectedType.getElementType());
+              transferShapes[id], selectedTypes[id].getElementType());
           Value tensor = builder.create<bufferization::ToTensorOp>(
               loc, tensorType, staging, /*restrict=*/true, /*writable=*/true);
           bindBuffer(builder, loc, tensor, l1Tiles[id][stream][bank]);
@@ -1158,7 +1174,7 @@ struct L1PrefetchMaterializePass
         for (unsigned id = 0; id < inputs; ++id) {
           Value source = l1Tiles[id][stream][bank];
           auto transferTarget =
-              asTransferView(rewriter, ubAlloc[id].getResult());
+              asTransferView(rewriter, ubAlloc[id].getResult(), id);
           if (failed(transferTarget))
             return signalPassFailure();
           Value target = *transferTarget;
@@ -1175,13 +1191,13 @@ struct L1PrefetchMaterializePass
               targetOffsets.push_back(offset);
             }
           }
-          if (flat && !targetOffsets.empty())
+          if (flat[id] && !targetOffsets.empty())
             targetOffsets.insert(targetOffsets.begin(),
                                  rewriter.getIndexAttr(0));
           SmallVector<OpFoldResult> sizes(liveSizes[id]);
           bool bounded = llvm::any_of(llvm::enumerate(sizes), [&](auto entry) {
             return getConstantIntValue(entry.value()) !=
-                   transferShape[entry.index()];
+                   transferShapes[id][entry.index()];
           });
           if (bounded || selectedTargets[id]) {
             for (OpFoldResult &size : sizes) {
@@ -1200,7 +1216,7 @@ struct L1PrefetchMaterializePass
               Value width =
                   getValueOrCreateConstantIndexOp(rewriter, loc, sizes.back());
               Value unit = rewriter.create<arith::ConstantIndexOp>(
-                  loc, 256 / selectedType.getElementTypeBitWidth());
+                  loc, 256 / selectedTypes[id].getElementTypeBitWidth());
               sizes.back() =
                   rewriter
                       .create<arith::MulIOp>(
@@ -1237,7 +1253,7 @@ struct L1PrefetchMaterializePass
       Value cols =
           getValueOrCreateConstantIndexOp(rewriter, loc, liveSizes[id].back());
       Value unit = rewriter.create<arith::ConstantIndexOp>(
-          loc, 256 / selectedType.getElementTypeBitWidth());
+          loc, 256 / selectedTypes[id].getElementTypeBitWidth());
       Value rounded = rewriter.create<arith::MulIOp>(
           loc, rewriter.create<arith::CeilDivUIOp>(loc, cols, unit), unit);
       Value tail = rewriter.create<arith::SubIOp>(loc, rounded, cols);
@@ -1250,15 +1266,15 @@ struct L1PrefetchMaterializePass
       if (auto originalTarget = selectedTargets[id])
         llvm::append_range(offsets, originalTarget.getMixedOffsets());
       else
-        offsets.assign(selectedType.getRank(), rewriter.getIndexAttr(0));
+        offsets.assign(selectedTypes[id].getRank(), rewriter.getIndexAttr(0));
       Value targetColumn =
           getValueOrCreateConstantIndexOp(rewriter, loc, offsets.back());
       offsets.back() =
           rewriter.create<arith::AddIOp>(loc, targetColumn, cols).getResult();
       SmallVector<OpFoldResult> sizes(liveSizes[id]);
-      if (flat)
+      if (flat[id])
         sizes.erase(sizes.begin());
-      SmallVector<OpFoldResult> strides(selectedType.getRank(),
+      SmallVector<OpFoldResult> strides(selectedTypes[id].getRank(),
                                         rewriter.getIndexAttr(1));
       sizes.back() = tail;
       Value dst = rewriter.create<memref::SubViewOp>(loc, ubCasts[id], offsets,

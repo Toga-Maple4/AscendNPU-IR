@@ -63,10 +63,12 @@ deriveAccessRoles(func::FuncOp func, KernelLayout &layout,
                   bufferization::MaterializeInDestinationOp store,
                   scf::ForOp outer, scf::ForOp inner,
                   ArrayRef<memref::LoadOp> metadataLoads, MemRefType tile,
-                  AccessRoles &roles) {
+                  AccessRoles &roles, ArrayRef<MemRefType> inputTiles = {}) {
   if (loads.empty() || !store || !tile)
     return "unmodelled_access_dependency";
   SmallVector<memref::ReinterpretCastOp> inputViews;
+  SmallVector<MemRefType> tilesByLoad;
+  bool hasInputTiles = inputTiles.size() == loads.size();
   auto pointer = [&](memref::ReinterpretCastOp view) -> BlockArgument {
     if (!view || !layout.isPublic(view.getSource()))
       return {};
@@ -89,6 +91,8 @@ deriveAccessRoles(func::FuncOp func, KernelLayout &layout,
                  : "unproved_pointer_overlap";
     inputViews.push_back(view);
     roles.inputs.push_back(arg);
+    tilesByLoad.push_back(hasInputTiles ? inputTiles[tilesByLoad.size()]
+                                        : tile);
   }
   auto outputView = accessView(store.getDest());
   roles.output = pointer(outputView);
@@ -108,14 +112,17 @@ deriveAccessRoles(func::FuncOp func, KernelLayout &layout,
   if (schedule == AccessSchedule::Program ||
       schedule == AccessSchedule::ProgramLoop) {
     for (BlockArgument input : roles.inputs) {
-      auto view = *llvm::find_if(
+      auto found = llvm::find_if(
           inputViews, [&](auto v) { return v.getSource() == input; });
+      auto view = *found;
+      MemRefType inputTile =
+          tilesByLoad[std::distance(inputViews.begin(), found)];
       auto strides = view.getMixedStrides();
-      if (tile.getRank() == 1 && strides.size() == 1 &&
+      if (inputTile.getRank() == 1 && strides.size() == 1 &&
           getConstantIntValue(strides.front()) == 1) {
         // One row has no inter-row stride; the physical transfer row is D.
         roles.inputStrides.push_back(IntegerAttr::get(
-            IndexType::get(func.getContext()), tile.getDimSize(0)));
+            IndexType::get(func.getContext()), inputTile.getDimSize(0)));
         continue;
       }
       if (strides.size() < 2 || getConstantIntValue(strides.back()) != 1)
