@@ -36,6 +36,8 @@ public:
       mte3Reachable[key] = val;
     } else if constexpr (Pipe == PIPE::PIPE_MTE2) {
       mte2Reachable[key] = val;
+    } else if constexpr (Pipe == PIPE::PIPE_MTE1) {
+      mte1Reachable[key] = val;
     } else {
       llvm::report_fatal_error("Unsupported pipe type");
     }
@@ -53,6 +55,11 @@ public:
       if (iter != mte2Reachable.end()) {
         return iter->second;
       }
+    } else if constexpr (Pipe == PIPE::PIPE_MTE1) {
+      auto iter = mte1Reachable.find(key);
+      if (iter != mte1Reachable.end()) {
+        return iter->second;
+      }
     } else {
       llvm::report_fatal_error("Unsupported pipe type");
     }
@@ -66,8 +73,11 @@ public:
       return;
 
     // propagate killRoot's reachability to genRoot before union
+    auto killDelivery = get<PIPE::PIPE_MTE1>(killRoot);
     auto killLoad = get<PIPE::PIPE_MTE2>(killRoot);
     auto killStore = get<PIPE::PIPE_MTE3>(killRoot);
+    if (killDelivery && killDelivery.value())
+      put<PIPE::PIPE_MTE1>(genRoot, true);
     if (killLoad && killLoad.value())
       put<PIPE::PIPE_MTE2>(genRoot, true);
     if (killStore && killStore.value())
@@ -79,6 +89,7 @@ public:
 private:
   DenseMap<Value, bool> mte3Reachable;
   DenseMap<Value, bool> mte2Reachable;
+  DenseMap<Value, bool> mte1Reachable;
 
   DenseMap<Value, Value> parent;
 

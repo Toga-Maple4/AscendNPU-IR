@@ -15,18 +15,19 @@
 // FINAL: call @load_gm_to_cbuf_2d_half_program_split(
 // FINAL: call @load_gm_to_cbuf_2d_half_program_split(
 // The committed per-consumer handoff precedes the unchanged paired drain.
-// FINAL: "hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = 2 : i64}>
+// FINAL: "hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = [[#FREE:]] : i64}>
 // FINAL: call @l12ub_2d_to_2d_half(
 // FINAL: call @l12ub_2d_to_2d_half(
 // FINAL: "hivm.intr.hivm.SET.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = 0 : i64}>
-// FINAL: "hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = 18 : i64}>
+// FINAL: "hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = [[#FREE + 16]] : i64}>
 // FINAL: call @l12ub_2d_to_2d_half_sub1(
 // FINAL: call @l12ub_2d_to_2d_half_sub1(
 // FINAL: "hivm.intr.hivm.SET.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = 16 : i64}>
-// FINAL: hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>]
+// FINAL: hivm.hir.sync_block_wait[<CUBE>, <PIPE_V>, <PIPE_MTE1>]
 // FINAL-LABEL: func.func @_gelu_bwd_kernel_mix_aiv(
 // FINAL-NOT: call @load_gm_to_
-// FINAL: hivm.hir.sync_block_set[<VECTOR>, <PIPE_MTE3>, <PIPE_MTE1>]
+// Separate input/output storage releases the selected inputs after their final VF reader.
+// FINAL: hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_MTE1>]
 // FINAL-NOT: call @load_gm_to_
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {

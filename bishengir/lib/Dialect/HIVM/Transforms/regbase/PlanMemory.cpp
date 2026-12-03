@@ -1410,12 +1410,14 @@ bool MemPlanRegBase::IsReuseVFCall(Value gen, Value kill) {
   auto genRoot = genAlloc.value().getResult();
   auto killRoot = killAlloc.value().getResult();
   auto genReachStore = IsInplaceReuseReachable<PIPE::PIPE_MTE3>(genRoot);
-  auto killReachLoad = IsInplaceReuseReachable<PIPE::PIPE_MTE2>(killRoot);
+  auto killReachLoad = IsInplaceReuseReachable<PIPE::PIPE_MTE2>(killRoot) ||
+                       IsInplaceReuseReachable<PIPE::PIPE_MTE1>(killRoot);
   auto loopParent = genAlloc.value()->getParentOfType<LoopLikeOpInterface>();
 
   // When `gen` reaches `store` and `kill` reaches `load`, inplace-reuse for
-  // `gen` and `kill` can cause mte2/mte3 pipeline stalls, because we need extra
-  // synchronization on the same ub address between loop interations.
+  // `gen` and `kill` makes the next input overwrite wait for the output store.
+  // Prefer separate storage for both local MTE2 loads and selected New-L1
+  // MTE1 deliveries; the existing aggressive tier may still reuse if needed.
   if (genReachStore && killReachLoad && loopParent) {
     LDBG("can't reuse " << genRoot << " and " << killRoot << "\n");
     return false;
@@ -1743,6 +1745,25 @@ void MemPlanRegBase::MergeInplaceSE() {
 
 PlanStatus MemPlanRegBase::PlanLocalMemAddress() {
   dmaFirstPipelineOpt.build(func_);
+  // On the split AIV, selected MTE1 writers live on the AIC. Their existing
+  // final-reader marks identify the UB roots without re-deriving cross-core
+  // ownership. Seed before optional VF merges so provenance follows the same
+  // union map as local DMA inputs, including reuse through intermediates.
+  if (func_->hasAttr("program_split.transformed") &&
+      queryFuncCoreType(func_) == TFuncCoreType::AIV) {
+    func_.walk([&](annotation::MarkOp mark) {
+      if (!mark->hasAttr(kSyncMemoryReadId) ||
+          !isa<MemRefType>(mark.getSrc().getType()))
+        return;
+      auto alloc = utils::tracebackMemRefToAlloc(mark.getSrc());
+      if (!alloc)
+        return;
+      auto info = bufferInfos.find(alloc->getResult());
+      if (info != bufferInfos.end() &&
+          info->second.bufferScope == AddressSpace::UB)
+        reachableMap.put<PIPE::PIPE_MTE1>(alloc->getResult(), true);
+    });
+  }
   // merge from the first storage entry
   MergeInplaceSE();
   ExpandMultiBufferStorageEntry();
