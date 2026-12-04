@@ -1,1 +1,319 @@
-{"schema_version":2,"profitability":{"version":2,"threshold":40,"decision":"unknown","reason":"unknown_operation_cost","inputs":3,"compute_score":null},"kind":"split_mix_half_grid","guard":{"input_tiles":[{"cols":2048,"element_bits":32,"rows":8},{"cols":2048,"element_bits":32,"rows":1},{"cols":2048,"element_bits":32,"rows":1}],"kind":"program_tiles","roles":{"input_strides":[{"arg":11,"type":"i32"},{"const":2048,"type":"i32"},{"const":2048,"type":"i32"}],"inputs":[{"arg":2,"type":"*fp32"},{"arg":4,"type":"*fp32"},{"arg":5,"type":"*fp32"}],"output":{"arg":3,"type":"*fp32"}},"tile":{"cols":2048,"element_bits":32,"rows":8},"tile_mode":"partial"},"launch":{"allow_odd_grid":true,"distribution":"resident_pairs","logical_grid":"xyz","resident_stride":28},"target":"Ascend950PR_9579","compile_options":{"enable_vf_fusion":true,"disable_vf_reachable_check":false,"hfusion_max_buffer_count_tuning":0,"enable_auto_multi_buffer":false}}
+{
+  "schema_version": 2,
+  "runtime_dispatch": {
+    "version": 1,
+    "policy": "programmed_gm_l1_and_work_tiles_v2",
+    "ordinary_binary": "l1-contract-program-heterogeneous.mlir.tmp.o.ordinary/kernel.o"
+  },
+  "profitability": {
+    "version": 3,
+    "model": "selected_allocation_v2",
+    "threshold": 40,
+    "decision": "unknown",
+    "reason": "unknown_operation_cost",
+    "inputs": 3,
+    "compute_score": null,
+    "candidate": {
+      "allocated_bytes": 81920,
+      "bf16_policy": "explicit_lowering_only",
+      "geometry": {
+        "contract": {
+          "guard": {
+            "input_tiles": [
+              {
+                "cols": 2048,
+                "element_bits": 32,
+                "rows": 8
+              },
+              {
+                "cols": 2048,
+                "element_bits": 32,
+                "rows": 1
+              },
+              {
+                "cols": 2048,
+                "element_bits": 32,
+                "rows": 1
+              }
+            ],
+            "kind": "program_tiles",
+            "roles": {
+              "input_strides": [
+                {
+                  "arg": 11,
+                  "type": "i32"
+                },
+                {
+                  "const": 2048,
+                  "type": "i32"
+                },
+                {
+                  "const": 2048,
+                  "type": "i32"
+                }
+              ],
+              "inputs": [
+                {
+                  "arg": 2,
+                  "type": "*fp32"
+                },
+                {
+                  "arg": 4,
+                  "type": "*fp32"
+                },
+                {
+                  "arg": 5,
+                  "type": "*fp32"
+                }
+              ],
+              "output": {
+                "arg": 3,
+                "type": "*fp32"
+              }
+            },
+            "tile": {
+              "cols": 2048,
+              "element_bits": 32,
+              "rows": 8
+            },
+            "tile_mode": "partial"
+          },
+          "launch": {
+            "allow_odd_grid": true,
+            "distribution": "resident_pairs",
+            "logical_grid": "xyz",
+            "resident_stride": 28
+          }
+        },
+        "inputs": [
+          {
+            "col_limit": 2048,
+            "cols": 20,
+            "element_bits": 32,
+            "row_limit": 8,
+            "rows": 13
+          },
+          {
+            "col_limit": 2048,
+            "cols": 18,
+            "element_bits": 32,
+            "row_limit": 1,
+            "rows": 21
+          },
+          {
+            "col_limit": 2048,
+            "cols": 18,
+            "element_bits": 32,
+            "row_limit": 1,
+            "rows": 21
+          }
+        ],
+        "kind": "program_tiles",
+        "nodes": [
+          [
+            "pid",
+            32,
+            0
+          ],
+          [
+            "const",
+            32,
+            8
+          ],
+          [
+            "mul",
+            32,
+            0,
+            1
+          ],
+          [
+            "cast",
+            64,
+            2
+          ],
+          [
+            "const",
+            64,
+            8
+          ],
+          [
+            "add",
+            64,
+            3,
+            4
+          ],
+          [
+            "arg",
+            32,
+            8
+          ],
+          [
+            "cast",
+            64,
+            6
+          ],
+          [
+            "max",
+            64,
+            3,
+            7
+          ],
+          [
+            "min",
+            64,
+            5,
+            8
+          ],
+          [
+            "sub",
+            64,
+            9,
+            3
+          ],
+          [
+            "min",
+            64,
+            10,
+            4
+          ],
+          [
+            "const",
+            64,
+            0
+          ],
+          [
+            "max",
+            64,
+            11,
+            12
+          ],
+          [
+            "arg",
+            32,
+            9
+          ],
+          [
+            "cast",
+            64,
+            14
+          ],
+          [
+            "max",
+            64,
+            15,
+            12
+          ],
+          [
+            "const",
+            64,
+            2048
+          ],
+          [
+            "min",
+            64,
+            16,
+            17
+          ],
+          [
+            "min",
+            64,
+            18,
+            17
+          ],
+          [
+            "max",
+            64,
+            19,
+            12
+          ],
+          [
+            "const",
+            64,
+            1
+          ]
+        ]
+      },
+      "geometry_reason": "program_extent_expressions",
+      "mode": "advisory",
+      "reduction_score": 25.6265625,
+      "threshold": 40,
+      "version": 2,
+      "work": 2050.125,
+      "work_reason": "supported_issue_work"
+    }
+  },
+  "kind": "split_mix_half_grid",
+  "guard": {
+    "input_tiles": [
+      {
+        "cols": 2048,
+        "element_bits": 32,
+        "rows": 8
+      },
+      {
+        "cols": 2048,
+        "element_bits": 32,
+        "rows": 1
+      },
+      {
+        "cols": 2048,
+        "element_bits": 32,
+        "rows": 1
+      }
+    ],
+    "kind": "program_tiles",
+    "roles": {
+      "input_strides": [
+        {
+          "arg": 11,
+          "type": "i32"
+        },
+        {
+          "const": 2048,
+          "type": "i32"
+        },
+        {
+          "const": 2048,
+          "type": "i32"
+        }
+      ],
+      "inputs": [
+        {
+          "arg": 2,
+          "type": "*fp32"
+        },
+        {
+          "arg": 4,
+          "type": "*fp32"
+        },
+        {
+          "arg": 5,
+          "type": "*fp32"
+        }
+      ],
+      "output": {
+        "arg": 3,
+        "type": "*fp32"
+      }
+    },
+    "tile": {
+      "cols": 2048,
+      "element_bits": 32,
+      "rows": 8
+    },
+    "tile_mode": "partial"
+  },
+  "launch": {
+    "allow_odd_grid": true,
+    "distribution": "resident_pairs",
+    "logical_grid": "xyz",
+    "resident_stride": 28
+  },
+  "target": "Ascend950PR_9579",
+  "compile_options": {
+    "enable_vf_fusion": true,
+    "disable_vf_reachable_check": false,
+    "hfusion_max_buffer_count_tuning": 0,
+    "enable_auto_multi_buffer": false
+  }
+}

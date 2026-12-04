@@ -1,12 +1,156 @@
 {
   "schema_version": 2,
+  "runtime_dispatch": {
+    "version": 1,
+    "policy": "programmed_gm_l1_and_work_tiles_v2",
+    "ordinary_binary": "l1-contract-program-tiles.mlir.tmp.o.ordinary/kernel.o"
+  },
   "profitability": {
-    "version": 2,
+    "version": 3,
+    "model": "selected_allocation_v2",
     "threshold": 40,
     "decision": "unknown",
     "reason": "unknown_operation_cost",
     "inputs": 2,
-    "compute_score": null
+    "compute_score": null,
+    "candidate": {
+      "allocated_bytes": 131072,
+      "bf16_policy": "explicit_lowering_only",
+      "geometry": {
+        "contract": {
+          "guard": {
+            "kind": "program_tiles",
+            "roles": {
+              "input_strides": [
+                {
+                  "arg": 7,
+                  "type": "i32"
+                },
+                {
+                  "arg": 9,
+                  "type": "i32"
+                }
+              ],
+              "inputs": [
+                {
+                  "arg": 2,
+                  "type": "*bf16"
+                },
+                {
+                  "arg": 3,
+                  "type": "*bf16"
+                }
+              ],
+              "output": {
+                "arg": 4,
+                "type": "*bf16"
+              }
+            },
+            "tile": {
+              "cols": 128,
+              "element_bits": 16,
+              "rows": 256
+            },
+            "tile_mode": "partial"
+          },
+          "launch": {
+            "allow_odd_grid": true,
+            "distribution": "resident_pairs",
+            "logical_grid": "xyz",
+            "resident_stride": 28
+          }
+        },
+        "inputs": [
+          {
+            "col_limit": 128,
+            "cols": 11,
+            "element_bits": 16,
+            "row_limit": 256,
+            "rows": 10
+          },
+          {
+            "col_limit": 128,
+            "cols": 11,
+            "element_bits": 16,
+            "row_limit": 256,
+            "rows": 10
+          }
+        ],
+        "kind": "program_tiles",
+        "nodes": [
+          [
+            "pid",
+            32,
+            0
+          ],
+          [
+            "const",
+            32,
+            256
+          ],
+          [
+            "mul",
+            32,
+            0,
+            1
+          ],
+          [
+            "cast",
+            64,
+            2
+          ],
+          [
+            "const",
+            64,
+            256
+          ],
+          [
+            "add",
+            64,
+            3,
+            4
+          ],
+          [
+            "arg",
+            32,
+            5
+          ],
+          [
+            "cast",
+            64,
+            6
+          ],
+          [
+            "max",
+            64,
+            3,
+            7
+          ],
+          [
+            "min",
+            64,
+            5,
+            8
+          ],
+          [
+            "sub",
+            64,
+            9,
+            3
+          ],
+          [
+            "const",
+            64,
+            128
+          ]
+        ]
+      },
+      "geometry_reason": "program_extent_expressions",
+      "mode": "advisory",
+      "threshold": 40,
+      "version": 2,
+      "work_reason": "unknown_operation_cost"
+    }
   },
   "kind": "split_mix_half_grid",
   "guard": {

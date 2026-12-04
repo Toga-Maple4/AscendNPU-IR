@@ -19,7 +19,7 @@ def analyze(source, prediction, reason=None):
                if s.startswith(prefix)]
     assert len(records) == 1, p.stderr
     record = records[0]
-    assert record['version'] == 2 and record['threshold'] == 40, record
+    assert record['version'] == 3 and record['model'] == 'selected_allocation_v2' and record['threshold'] == 40, record
     assert record['decision'] == prediction, record
     if reason:
         assert record['reason'] == reason, record

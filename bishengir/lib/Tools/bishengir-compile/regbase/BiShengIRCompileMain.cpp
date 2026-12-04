@@ -487,6 +487,22 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
   std::vector<std::unique_ptr<Diagnostic>> collectedDiagnostics;
   // Ordinary fallback tuning must not change the separate retry configuration.
   const BiShengIRCompileMainConfig requestedConfig = config;
+  // Both L1 rejection and a launch-time ordinary companion compile the same
+  // pristine program with the same requested ordinary recovery settings. The
+  // unrequested ordinary pipeline is deliberately outside this helper.
+  auto compileOrdinaryAlternative =
+      [&](ModuleOp pristine, StringRef output,
+          StringRef saveTemps) -> FailureOr<BiShengIRCompileMainConfig> {
+    auto ordinaryConfig = requestedConfig;
+    ordinaryConfig.setEnableProgramSplitMix(false);
+    ordinaryConfig.setEnableAutoMultiBuffer(false);
+    ordinaryConfig.setOutputFile(output.str());
+    ordinaryConfig.setSaveTemps(saveTemps.str());
+    OwningOpRef<ModuleOp> ordinary(pristine.clone());
+    if (failed(runOrdinaryRegBasePipeline(*ordinary, ordinaryConfig)))
+      return failure();
+    return ordinaryConfig;
+  };
   const bool requestProgramSplit = config.getEnableProgramSplitMix();
   const bool effectiveAutoMultiBuffer = config.getEnableAutoMultiBuffer();
   // The first attempt always uses the ordinary kernel schedule. The option
@@ -498,6 +514,12 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
   if (requestProgramSplit)
     (void)llvm::sys::fs::remove(splitResultPath);
   bool acceptedProgramSplit = false;
+  OwningOpRef<ModuleOp> ordinaryCompanion;
+  bool companionCompiled = false;
+  const std::string ordinaryDirectory = config.getOutputFile() + ".ordinary";
+  llvm::SmallString<256> ordinaryRelative(
+      llvm::sys::path::filename(ordinaryDirectory));
+  llvm::sys::path::append(ordinaryRelative, "kernel.o");
   bool candidateAccepted = false;
   hivm::L1PrefetchPSProfitability profitability;
   OwningOpRef<ModuleOp> candidateModule;
@@ -592,6 +614,18 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
     }
   }
 
+  // Runtime depth can decline L1 independently of a known/static score.
+  // Keep pristine source for one ordinary companion only for host-visible
+  // domains; metadata/loop-dependent depth remains explicitly unknown.
+  if (candidateAccepted && profitability.candidate &&
+      !profitability.filtered()) {
+    auto geometry = profitability.candidate.getAs<DictionaryAttr>("geometry");
+    auto kind = geometry.getAs<StringAttr>("kind");
+    if (kind && (kind == "program_tiles" || kind == "flat_tiles" ||
+                 kind == "tiles_2d" || kind == "persistent_tiles"))
+      ordinaryCompanion = OwningOpRef<ModuleOp>(mod.clone());
+  }
+
   auto writeProgramSplitResult = [&]() -> LogicalResult {
     if (requestProgramSplit) {
       std::error_code ec;
@@ -603,8 +637,15 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
       llvm::json::OStream json(result);
       json.object([&] {
         json.attribute("schema_version", 2);
+        if (companionCompiled)
+          json.attributeObject("runtime_dispatch", [&] {
+            json.attribute("version", 1);
+            json.attribute("policy", "programmed_gm_l1_and_work_tiles_v2");
+            json.attribute("ordinary_binary", ordinaryRelative.str());
+          });
         json.attributeObject("profitability", [&] {
-          json.attribute("version", 2);
+          json.attribute("version", 3);
+          json.attribute("model", profitability.model);
           json.attribute("threshold", 40);
           json.attribute("decision", profitability.decision());
           json.attribute("reason", profitability.reason);
@@ -613,6 +654,7 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
             json.attribute("compute_score", *profitability.score);
           else
             json.attribute("compute_score", nullptr);
+          hivm::writeL1PrefetchCandidateScore(json, profitability.candidate);
         });
         json.attribute("kind", acceptedProgramSplit ? "split_mix_half_grid"
                                                     : "ordinary");
@@ -813,7 +855,8 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
     if (!hasUBFailureAndSelectedMultibuffering)
       return false;
     if (profitability.filtered()) {
-      llvm::errs() << "[program-split] filtered: compute_score_below_40\n";
+      llvm::errs() << "[program-split] filtered: " << profitability.reason
+                   << "\n";
       return false;
     }
 
@@ -866,13 +909,19 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
   if (!*initial) {
     // No probe or rejected split IR is reused by the ordinary fallback.
     if (effectiveAutoMultiBuffer && supportedProgramSplitTarget) {
-      config.setEnableAutoMultiBuffer(false);
       RetriablePassManager::emitFallbackNote(
           "capacity rejection after New-L1 opportunity",
           "enable-auto-multi-buffer", "false");
-    }
-    if (failed(runOrdinaryRegBasePipeline(mod, config)))
+      auto ordinary = compileOrdinaryAlternative(
+          mod, requestedConfig.getOutputFile(), requestedConfig.getSaveTemps());
+      if (failed(ordinary))
+        return failure();
+      config = *ordinary;
+    } else if (failed(runOrdinaryRegBasePipeline(mod, config))) {
+      // Preserve ordinary behavior when no capacity-triggered L1 attempt
+      // exists.
       return failure();
+    }
     return writeProgramSplitResult();
   }
 
@@ -895,6 +944,29 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
     fileHandle->os() << mod << '\n';
     fileHandle->keep();
   }
+  if (acceptedProgramSplit && ordinaryCompanion) {
+    llvm::SmallString<256> directory(ordinaryDirectory);
+    if (auto error = llvm::sys::fs::create_directories(directory)) {
+      mod.emitError("could not create ordinary companion directory: ")
+          << error.message();
+      return failure();
+    }
+    std::string ordinaryTemps;
+    if (!requestedConfig.getSaveTemps().empty()) {
+      llvm::SmallString<256> path(requestedConfig.getSaveTemps());
+      llvm::sys::path::append(path,
+                              llvm::sys::path::filename(ordinaryDirectory));
+      ordinaryTemps = path.str().str();
+    }
+    llvm::sys::path::append(directory, "kernel");
+    if (failed(compileOrdinaryAlternative(*ordinaryCompanion, directory,
+                                          ordinaryTemps))) {
+      mod.emitError("could not compile required ordinary launch companion");
+      return failure();
+    }
+    companionCompiled = true;
+  }
+  // Publish only when the complete promised executable set is available.
   return writeProgramSplitResult();
 }
 

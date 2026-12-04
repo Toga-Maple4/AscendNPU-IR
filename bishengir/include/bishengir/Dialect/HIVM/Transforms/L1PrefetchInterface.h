@@ -8,6 +8,10 @@
 #include <optional>
 #include <string>
 
+namespace llvm::json {
+class OStream;
+}
+
 namespace mlir::hacc {
 class HACCTargetDeviceSpecInterface;
 }
@@ -50,15 +54,24 @@ inline func::FuncOp getL1PrefetchPSEntry(ModuleOp module) {
 // Policy is separate from semantic acceptance and physical capacity. Unknown
 // scores do not reject; exactly 40 passes. No runtime information is consulted.
 struct L1PrefetchPSProfitability {
+  // Launch-dependent candidate facts remain advisory. Only an exact static
+  // transfer score may replace the existing allocation score below.
+  DictionaryAttr candidate;
+  std::optional<double> work;
+  double allocatedBytes = 0;
   std::optional<double> score;
+  StringRef model = "selected_allocation_v2";
   StringRef reason = "not_analyzed";
   unsigned inputs = 0;
-  bool filtered() const { return score && *score < 40; }
+  bool oneWorkTile = false;
+  bool filtered() const { return oneWorkTile || (score && *score < 40); }
   StringRef decision() const {
-    return !score ? "unknown" : filtered() ? "filtered" : "passed";
+    return filtered() ? "filtered" : !score ? "unknown" : "passed";
   }
 };
 L1PrefetchPSProfitability getL1PrefetchPSProfitability(func::FuncOp func);
+void writeL1PrefetchCandidateScore(llvm::json::OStream &json,
+                                   DictionaryAttr candidate);
 
 // Integrity only: binds the accepted selection to its structured executable IR.
 // This is not semantic recognition, nor a serialized transformation plan.
@@ -66,18 +79,21 @@ std::string l1PrefetchPSFingerprint(func::FuncOp func);
 LogicalResult verifyL1PrefetchPSAcceptance(func::FuncOp func);
 // Runtime ABI facts must leave the compiler. Derive them from accepted pristine
 // IR, rather than duplicating them in the inter-pass proof annotations.
-// A nonempty rejection reason denotes an unsupported interface or reservation. An
-// empty reason on failure denotes an invalid compiler handoff and is fatal.
-FailureOr<DictionaryAttr> getL1PrefetchPSLaunchContract(
-    func::FuncOp func, hacc::HACCTargetDeviceSpecInterface targetSpec,
-    std::string &rejectReason);
+// A nonempty rejection reason denotes an unsupported interface or reservation.
+// An empty reason on failure denotes an invalid compiler handoff and is fatal.
+FailureOr<DictionaryAttr>
+getL1PrefetchPSLaunchContract(func::FuncOp func,
+                              hacc::HACCTargetDeviceSpecInterface targetSpec,
+                              std::string &rejectReason);
 
-// Validate internal pointer-role metadata, independently of semantic eligibility.
-// The producer supplies its original TTAdapter function for public-index/type
-// checks. Lowered consumers omit it: outlining/hidden-argument insertion may
-// change the current signature, while role indices retain their original ABI.
-LogicalResult verifyL1PrefetchPSRealizationRoles(
-    Operation *anchor, DictionaryAttr contract, func::FuncOp originalABI = {});
+// Validate internal pointer-role metadata, independently of semantic
+// eligibility. The producer supplies its original TTAdapter function for
+// public-index/type checks. Lowered consumers omit it:
+// outlining/hidden-argument insertion may change the current signature, while
+// role indices retain their original ABI.
+LogicalResult verifyL1PrefetchPSRealizationRoles(Operation *anchor,
+                                                 DictionaryAttr contract,
+                                                 func::FuncOp originalABI = {});
 
 // External schema facts, separate from the unchanged physical realization ABI.
 FailureOr<DictionaryAttr> getL1PrefetchPSExternalContract(func::FuncOp func);

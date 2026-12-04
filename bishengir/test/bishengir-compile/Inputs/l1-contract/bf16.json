@@ -1,5 +1,72 @@
 {
   "schema_version": 2,
+  "runtime_dispatch": {
+    "version": 1,
+    "policy": "programmed_gm_l1_and_work_tiles_v2",
+    "ordinary_binary": "l1-prefetch-bf16.mlir.tmp.o.ordinary/kernel.o"
+  },
+  "profitability": {
+    "version": 3,
+    "model": "selected_allocation_v2",
+    "threshold": 40,
+    "decision": "passed",
+    "reason": "compute_score_at_least_40",
+    "inputs": 1,
+    "compute_score": 184,
+    "candidate": {
+      "allocated_bytes": 131072,
+      "bf16_policy": "explicit_lowering_only",
+      "geometry": {
+        "contract": {
+          "guard": {
+            "kind": "tiles_2d",
+            "roles": {
+              "cols": {
+                "arg": 5,
+                "type": "i32"
+              },
+              "inputs": [
+                {
+                  "arg": 2,
+                  "type": "*bf16"
+                }
+              ],
+              "output": {
+                "arg": 3,
+                "type": "*bf16"
+              },
+              "rows": {
+                "arg": 4,
+                "type": "i32"
+              },
+              "stride": {
+                "const": 8192,
+                "type": "i32"
+              }
+            },
+            "tile": {
+              "cols": 2048,
+              "element_bits": 16,
+              "rows": 32
+            },
+            "tile_mode": "partial"
+          },
+          "launch": {
+            "allow_odd_grid": false,
+            "distribution": "half_grid"
+          }
+        },
+        "kind": "tiles_2d"
+      },
+      "geometry_reason": "launch_partition",
+      "mode": "advisory",
+      "reduction_score": 184,
+      "threshold": 40,
+      "version": 2,
+      "work": 23552,
+      "work_reason": "supported_issue_work"
+    }
+  },
   "kind": "split_mix_half_grid",
   "guard": {
     "kind": "tiles_2d",
@@ -44,13 +111,5 @@
     "disable_vf_reachable_check": false,
     "hfusion_max_buffer_count_tuning": 0,
     "enable_auto_multi_buffer": false
-  },
-  "profitability": {
-    "version": 2,
-    "threshold": 40,
-    "decision": "passed",
-    "reason": "compute_score_at_least_40",
-    "inputs": 1,
-    "compute_score": 184
   }
 }

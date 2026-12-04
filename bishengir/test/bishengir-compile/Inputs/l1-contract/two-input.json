@@ -1,5 +1,76 @@
 {
   "schema_version": 2,
+  "runtime_dispatch": {
+    "version": 1,
+    "policy": "programmed_gm_l1_and_work_tiles_v2",
+    "ordinary_binary": "l1-prefetch-two-input.mlir.tmp.o.ordinary/kernel.o"
+  },
+  "profitability": {
+    "version": 3,
+    "model": "selected_allocation_v2",
+    "threshold": 40,
+    "decision": "passed",
+    "reason": "compute_score_at_least_40",
+    "inputs": 2,
+    "compute_score": 130,
+    "candidate": {
+      "allocated_bytes": 131072,
+      "bf16_policy": "explicit_lowering_only",
+      "geometry": {
+        "contract": {
+          "guard": {
+            "kind": "tiles_2d",
+            "roles": {
+              "cols": {
+                "arg": 7,
+                "type": "i32"
+              },
+              "inputs": [
+                {
+                  "arg": 2,
+                  "type": "*fp16"
+                },
+                {
+                  "arg": 3,
+                  "type": "*fp16"
+                }
+              ],
+              "output": {
+                "arg": 4,
+                "type": "*fp16"
+              },
+              "rows": {
+                "arg": 6,
+                "type": "i32"
+              },
+              "stride": {
+                "arg": 5,
+                "type": "i32"
+              }
+            },
+            "tile": {
+              "cols": 2048,
+              "element_bits": 16,
+              "rows": 16
+            },
+            "tile_mode": "partial"
+          },
+          "launch": {
+            "allow_odd_grid": false,
+            "distribution": "half_grid"
+          }
+        },
+        "kind": "tiles_2d"
+      },
+      "geometry_reason": "launch_partition",
+      "mode": "advisory",
+      "reduction_score": 130,
+      "threshold": 40,
+      "version": 2,
+      "work": 16640,
+      "work_reason": "supported_issue_work"
+    }
+  },
   "kind": "split_mix_half_grid",
   "guard": {
     "kind": "tiles_2d",
@@ -48,13 +119,5 @@
     "disable_vf_reachable_check": false,
     "hfusion_max_buffer_count_tuning": 0,
     "enable_auto_multi_buffer": false
-  },
-  "profitability": {
-    "version": 2,
-    "threshold": 40,
-    "decision": "passed",
-    "reason": "compute_score_at_least_40",
-    "inputs": 2,
-    "compute_score": 130
   }
 }

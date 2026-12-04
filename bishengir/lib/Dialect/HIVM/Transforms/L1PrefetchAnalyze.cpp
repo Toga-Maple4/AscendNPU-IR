@@ -3,6 +3,7 @@
  */
 #include "L1PrefetchAddress.h"
 #include "L1PrefetchFacts.h"
+#include "L1PrefetchScoring.h"
 #include "bishengir/Dialect/Analysis/VFFusion/CostModelInfo/CostModelInfo.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
@@ -351,7 +352,8 @@ static CandidateResult analyzeAndAttachCandidate(ModuleOp module,
 namespace {
 
 // Read-only issue-work estimate, not a cycle estimate or a semantic proof.
-hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
+hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func,
+                                                      bool reductions = false) {
   hivm::L1PrefetchPSProfitability facts;
   auto &score = facts.score;
   auto &reason = facts.reason;
@@ -373,9 +375,20 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
       inputBytes += static_cast<double>(type.getNumElements()) *
                     type.getElementTypeBitWidth() / 8;
     });
+    facts.allocatedBytes = inputBytes;
     if (inputBytes <= 0) {
       reason = "missing_selected_storage";
       return;
+    }
+
+    if (reductions) {
+      if (auto promoted = hivm::l1prefetch::promotedBF16ReductionWork(func)) {
+        facts.work = *promoted;
+        score = *promoted / (inputBytes / 1024);
+        reason = facts.filtered() ? "compute_score_below_40"
+                                  : "compute_score_at_least_40";
+        return;
+      }
     }
 
     // Count the tensor arithmetic feeding the sole proved output. Constant
@@ -410,6 +423,58 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
       if (op->getBlock() != computeBlock) {
         reason = "unknown_compute_multiplicity";
         return;
+      }
+      if (reductions) {
+        if (isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp,
+                linalg::BroadcastOp, linalg::TransposeOp>(op)) {
+          worklist.push_back(op->getOperand(0));
+          continue;
+        }
+        if (auto insert = dyn_cast<tensor::InsertSliceOp>(op)) {
+          worklist.push_back(insert.getSource());
+          worklist.push_back(insert.getDest());
+          continue;
+        }
+        if (auto reduce = dyn_cast<linalg::ReduceOp>(op)) {
+          auto source =
+              dyn_cast<RankedTensorType>(reduce.getInputs()[0].getType());
+          auto output = dyn_cast<RankedTensorType>(value.getType());
+          auto dims = reduce.getDimensions();
+          auto &body = reduce.getCombiner().front();
+          if (reduce.getInputs().size() != 1 || reduce.getInits().size() != 1 ||
+              !source || !output || !source.hasStaticShape() ||
+              !output.hasStaticShape() || !source.getElementType().isF32() ||
+              !output.getElementType().isF32() || source.getRank() == 0 ||
+              dims.size() != 1 || dims[0] != source.getRank() - 1 ||
+              source.getShape().drop_back() != output.getShape() ||
+              body.getOperations().size() != 2 ||
+              !isa<arith::AddFOp, arith::MaximumFOp>(body.front()) ||
+              body.front().getNumOperands() != 2 ||
+              body.front().getOperand(0) != body.getArgument(0) ||
+              body.front().getOperand(1) != body.getArgument(1) ||
+              cast<linalg::YieldOp>(body.back()).getValues()[0] !=
+                  body.front().getResult(0)) {
+            reason = "unsupported_reduction_cost_or_geometry";
+            return;
+          }
+          auto &reductionCosts =
+              analysis::CostModelInfo::getInstance().getConfigMap(true);
+          auto entry = reductionCosts.find(
+              body.front().getRegisteredInfo()->getTypeID());
+          if (entry == reductionCosts.end() ||
+              !entry->second.count(analysis::TypeKind::F32)) {
+            reason = "unknown_reduction_cost";
+            return;
+          }
+          // K-1 vector accumulations and one horizontal reduction per row.
+          // This is the proposed issue-work model, not elapsed cycles.
+          auto width = source.getShape().back();
+          work += double(output.getNumElements()) * ((width + 63) / 64) *
+                  entry->second.at(analysis::TypeKind::F32).execInterval;
+          worklist.append(reduce.getInputs().begin(), reduce.getInputs().end());
+          worklist.append(reduce.getInits().begin(), reduce.getInits().end());
+          continue;
+        }
       }
       auto type = dyn_cast<RankedTensorType>(value.getType());
       if (!type || !type.hasStaticShape() || op->getNumResults() != 1) {
@@ -475,6 +540,7 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
       work += static_cast<double>(type.getNumElements()) * width / 2048 *
               *issueInterval;
     }
+    facts.work = work;
     score = work / (inputBytes / 1024);
 
     reason = facts.filtered() ? "compute_score_below_40"
@@ -490,13 +556,14 @@ hivm::L1PrefetchPSProfitability evaluateProfitability(func::FuncOp func) {
 }
 
 void reportProfitability(func::FuncOp func) {
-  const auto facts = evaluateProfitability(func);
+  const auto facts = hivm::getL1PrefetchPSProfitability(func);
   llvm::errs() << "[program-split-profitability] ";
   llvm::json::OStream json(llvm::errs());
   json.object([&] {
-    json.attribute("version", 2);
-    json.attribute("threshold", 40);
     json.attribute("function", func.getSymName());
+    json.attribute("version", 3);
+    json.attribute("model", facts.model);
+    json.attribute("threshold", 40);
     json.attribute("decision", facts.decision());
     json.attribute("reason", facts.reason);
     json.attribute("inputs", facts.inputs);
@@ -504,6 +571,7 @@ void reportProfitability(func::FuncOp func) {
       json.attribute("compute_score", *facts.score);
     else
       json.attribute("compute_score", nullptr);
+    hivm::writeL1PrefetchCandidateScore(json, facts.candidate);
   });
   llvm::errs() << "\n";
 }
@@ -573,5 +641,72 @@ mlir::hivm::createL1PrefetchAnalyzePass(bool ordinaryAutoBlockify) {
 
 mlir::hivm::L1PrefetchPSProfitability
 mlir::hivm::getL1PrefetchPSProfitability(func::FuncOp func) {
-  return evaluateProfitability(func);
+  auto facts = evaluateProfitability(func);
+  auto extended = evaluateProfitability(func, true);
+  facts.candidate = hivm::l1prefetch::buildCandidateScore(func, extended);
+  // Unknown launch extents do not replace the established production policy.
+  // The compiler publishes an exact transfer score only when every selected
+  // input has proved constant live geometry. The ordinary-first driver owns
+  // the actual retry decision.
+  if (auto score = facts.candidate.getAs<FloatAttr>("static_transfer_score")) {
+    facts.score = score.getValueAsDouble();
+    facts.model = "programmed_gm_l1_v1";
+    facts.reason = facts.filtered() ? "compute_score_below_40"
+                                    : "estimated_programmed_gm_l1_work";
+  }
+  // No assumed launch arguments: only fixed Persistent domains establish
+  // this policy here. Other domains are decided by the common host evaluator.
+  auto geometry = facts.candidate.getAs<DictionaryAttr>("geometry");
+  if (auto domain = geometry.getAs<DictionaryAttr>("fixed_work_domain")) {
+    auto contract = geometry.getAs<DictionaryAttr>("contract");
+    auto launch = contract.getAs<DictionaryAttr>("launch");
+    auto tile =
+        contract.getAs<DictionaryAttr>("guard").getAs<DictionaryAttr>("tile");
+    int64_t n = launch.getAs<IntegerAttr>("logical_programs").getInt();
+    int64_t steps = domain.getAs<IntegerAttr>("persistent_steps").getInt();
+    int64_t rows = domain.getAs<IntegerAttr>("row_tasks").getInt();
+    int64_t stride = domain.getAs<IntegerAttr>("stride").getInt();
+    int64_t cols = tile.getAs<IntegerAttr>("cols").getInt();
+    // Accepted i32 counts and constant aligned stride bound this product by
+    // i64.
+    int64_t maximum = std::min(steps, ((rows + n - 1) / n) * (stride / cols));
+    facts.oneWorkTile = maximum <= 1;
+    if (facts.oneWorkTile)
+      facts.reason = "at_most_one_work_tile_per_aiv";
+  }
+  return facts;
+}
+
+void mlir::hivm::writeL1PrefetchCandidateScore(llvm::json::OStream &json,
+                                               DictionaryAttr candidate) {
+  if (!candidate)
+    return;
+  std::function<void(Attribute)> write = [&](Attribute value) {
+    if (auto boolean = dyn_cast<BoolAttr>(value))
+      json.value(boolean.getValue());
+    else if (auto integer = dyn_cast<IntegerAttr>(value))
+      json.value(integer.getInt());
+    else if (auto number = dyn_cast<FloatAttr>(value))
+      json.value(number.getValueAsDouble());
+    else if (auto string = dyn_cast<StringAttr>(value))
+      json.value(string.getValue());
+    else if (auto array = dyn_cast<ArrayAttr>(value)) {
+      json.array([&] {
+        for (auto item : array)
+          write(item);
+      });
+    } else if (auto dictionary = dyn_cast<DictionaryAttr>(value)) {
+      json.object([&] {
+        for (auto item : dictionary) {
+          json.attributeBegin(item.getName().strref());
+          write(item.getValue());
+          json.attributeEnd();
+        }
+      });
+    } else
+      llvm_unreachable("unsupported candidate score attribute");
+  };
+  json.attributeBegin("candidate");
+  write(candidate);
+  json.attributeEnd();
 }

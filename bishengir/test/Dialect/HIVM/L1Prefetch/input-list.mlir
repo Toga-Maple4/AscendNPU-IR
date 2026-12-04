@@ -9,7 +9,8 @@
 // RUN: mkdir -p %t.ir
 // The A5 driver owns the regbase pipeline; inspect its actual materialization and final IR.
 // RUN: bishengir-compile %t.eligible --target=Ascend950PR_9589 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-multi-buffer=true --enable-program-split-mix=true --disable-ffts --mlir-print-ir-after=l1-prefetch-materialize,hivm-plan-memory-regbase --save-temps=%t.ir -o %t.external 2> %t.external.log
-// RUN: python3 -c "import pathlib; print(pathlib.Path('%t.external.log').read_text().split('// -----// IR Dump After PlanMemoryRegBase (hivm-plan-memory-regbase) //----- //')[-1])" | FileCheck %s --check-prefix=LOWER
+// Check the primary MIX plan; the following ordinary companion has its own dump.
+// RUN: python3 -c "import pathlib; chunks=pathlib.Path('%t.external.log').read_text().split('// -----// IR Dump After PlanMemoryRegBase (hivm-plan-memory-regbase) //----- //'); print(next(c for c in reversed(chunks[1:]) if 'func.func @three_inputs_mix_aic' in c))" | FileCheck %s --check-prefix=LOWER
 // RUN: FileCheck %s --check-prefix=MATERIALIZE < %t.external.log
 // RUN: FileCheck %s --check-prefix=CONTRACT < %t.external.program_split.json
 // CONTRACT: "kind":"split_mix_half_grid"
