@@ -11,10 +11,16 @@
 // The smaller BF16 case now exhausts ordinary MB-preserving recovery first.
 // Its AllOp fusion retry fits, so New-L1 must not replace that ordinary result.
 // RUN: sed 's/2048/1024/g' %t.input.mlir > %t.fits.mlir
-// RUN: bishengir-compile %t.fits.mlir --target=Ascend950PR_9589 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.fits.o
+// RUN: bishengir-compile %t.fits.mlir --target=Ascend950PR_9589 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.fits.o > %t.fits.log 2>&1
+// RUN: FileCheck %s --check-prefix=ORDER < %t.fits.log
 // RUN: FileCheck %s --check-prefix=SMALL < %t.fits.o.program_split.json
 // ORDINARY: "kind":"ordinary"
-// SMALL: "kind":"ordinary"
+// ORDER: trying ordinary MB with reuse and fusion recovery
+// ORDER-NOT: analyzing candidate
+// ORDER: retrying ordinary MB with all-op fusion
+// ORDER-NOT: analyzing candidate
+// SMALL: "reason":"not_analyzed","inputs":0,"compute_score":null
+// SMALL-SAME: "kind":"ordinary"
 // SMALL-SAME: "reason":"ordinary_compiled"
 // SMALL-SAME: "hfusion_max_buffer_count_tuning":2
 // SMALL-SAME: "enable_auto_multi_buffer":true

@@ -36,7 +36,9 @@ assert accepted["kind"] == "split_mix_half_grid", accepted
 first = result.stdout.index("trying ordinary MB with reuse and fusion recovery")
 second = result.stdout.index("trying New-L1 after UB failure and confirmed selected-input multibuffering")
 fusion = result.stdout.index("retrying ordinary MB with all-op fusion")
-assert first < fusion < second
+analysis = result.stdout.index("analyzing candidate after ordinary MB UB failure")
+assert first < fusion < analysis < second
+assert result.stdout.count("analyzing candidate") == 1
 assert "set enable-auto-multi-buffer to false" not in result.stdout
 
 # Remove only the semantic premise. Work, dtype, tile and grid stay unchanged.

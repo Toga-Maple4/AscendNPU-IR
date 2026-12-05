@@ -19,7 +19,7 @@ options = ['--target=Ascend950PR_9579', '--enable-lib-call-no-inline=false',
 for name, text, score, kind in [('below', below, 36, 'ordinary'),
     ('equal', boundary, 40, 'split_mix_half_grid'),
     ('unknown', unknown, None, 'split_mix_half_grid'),
-    ('ordinary', below.replace('32768', '1024'), 36, 'ordinary')]:
+    ('ordinary', below.replace('32768', '1024'), None, 'ordinary')]:
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         input = root / 'input.mlir'
@@ -29,7 +29,11 @@ for name, text, score, kind in [('below', below, 36, 'ordinary'),
                               capture_output=True, text=True)
         prefix = '[program-split-profitability] '
         records = [json.loads(line[len(prefix):]) for line in proc.stderr.splitlines() if line.startswith(prefix)]
-        assert len(records) == 1 and records[0]['compute_score'] == score, (name, proc.stderr)
+        if name == 'ordinary':
+            assert not records, proc.stderr
+            assert 'analyzing candidate' not in proc.stderr
+        else:
+            assert len(records) == 1 and records[0]['compute_score'] == score, (name, proc.stderr)
         result = root / 'kernel.program_split.json'
         if kind is None:
             assert proc.returncode != 0 and not result.exists() and not (root / 'kernel.o').exists(), (name, proc.stderr)
@@ -38,6 +42,11 @@ for name, text, score, kind in [('below', below, 36, 'ordinary'),
             assert proc.returncode == 0 and (root / 'kernel.o').exists(), (name, proc.stderr)
             data = json.loads(result.read_text())
             assert data['kind'] == kind and data['profitability']['compute_score'] == score, data
+            if name == 'ordinary':
+                assert data['reason'] == 'ordinary_compiled', data
+                assert data['profitability']['reason'] == 'not_analyzed', data
+                assert data['profitability']['inputs'] == 0, data
+                assert 'candidate' not in data['profitability'], data
             if name == 'below':
                 assert '[program-split] filtered: compute_score_below_40' in proc.stderr
                 assert data['compile_options']['enable_auto_multi_buffer'] is False

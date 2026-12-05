@@ -537,93 +537,21 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
     } else if (!supportedProgramSplitTarget) {
       candidateReason = "unsupported_target";
     } else {
-      candidateModule = OwningOpRef<ModuleOp>(mod.clone());
-      // The pristine ordinary module is unchanged. Resolve frontend intrinsic
-      // calls on the candidate using ordinary lowering's existing conversion,
-      // so semantic analysis reads operation interfaces rather than treating
-      // an opaque call spelling as either pure or forbidden by name.
-      if (failed(hfusion::adaptTritonKernelCalls(*candidateModule,
-                                                 /*preserveUnrelatedIR=*/true)))
-        return failure();
-      // Existing numerical policy may inspect the original input-copy graph.
-      // Keep that decision when staging later replaces those copies.
-      hfusion::markCumulativeNumericalRequirements(*candidateModule);
-      if (failed(runPipeline(
-              *candidateModule,
-              [&](mlir::PassManager &pm) {
-                pm.addPass(hivm::createL1PrefetchAnalyzePass(
-                    config.getEnableTritonKernelCompile() &&
-                    config.getEnableAutoBlockifyLoop()));
-              },
-              config, "L1-semantic-analysis")))
-        return failure();
-      auto entry = hivm::getL1PrefetchPSEntry(*candidateModule);
-      if (!entry) {
-        candidateReason = "multiple_or_missing_functions";
-      } else {
-        candidateAccepted = entry->hasAttr("l1_prefetch_ps.accepted");
-        if (candidateAccepted) {
-          profitability = hivm::getL1PrefetchPSProfitability(entry);
-          std::string interfaceReason;
-          auto targetSpec = hacc::utils::getNPUTargetSpecAttr(
-              entry.getContext(), requestedConfig.getTarget(), entry.getLoc());
-          auto contract = hivm::getL1PrefetchPSLaunchContract(entry, targetSpec,
-                                                              interfaceReason);
-          if (failed(contract)) {
-            if (interfaceReason.empty())
-              return failure();
-            if (interfaceReason != "l1_reservation_exceeds_capacity") {
-              entry.emitError("L1 pipeline error: ") << interfaceReason;
-              return failure();
-            }
-            candidateAccepted = false;
-            candidateReason = interfaceReason;
-          } else {
-            candidateRuntimeContract = *contract;
-            auto external = hivm::getL1PrefetchPSExternalContract(entry);
-            if (failed(external)) {
-              entry.emitError(
-                  "could not derive the accepted external launch contract");
-              return failure();
-            }
-            candidateExternalContract = *external;
-            candidateProof =
-                entry->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
-            candidateReason = "accepted";
-          }
-        } else {
-          auto reason =
-              entry->getAttrOfType<StringAttr>("l1_prefetch_ps.reject_reason");
-          if (!reason) {
-            entry.emitError(
-                "L1 pipeline error: semantic analysis produced no outcome");
-            return failure();
-          }
-          candidateReason = reason.getValue().str();
+      candidateReason = "ordinary_compiled";
+      // Source-supplied physical plans are never trusted, including when MB
+      // succeeds and semantic analysis is skipped.
+      if (auto entry = hivm::getL1PrefetchPSEntry(mod)) {
+        for (NamedAttribute attr : entry->getAttrs()) {
+          if (!attr.getName().strref().starts_with("program_split."))
+            continue;
+          llvm::errs()
+              << "[program-split] reject: preexisting_program_split_plan\n";
+          mod.emitError(
+              "L1 pipeline error: source-supplied split plan is not trusted");
+          return failure();
         }
       }
     }
-  }
-
-  if (requestProgramSplit && !candidateAccepted) {
-    llvm::errs() << "[program-split] reject: " << candidateReason << "\n";
-    if (candidateReason == "preexisting_program_split_plan") {
-      mod.emitError(
-          "L1 pipeline error: source-supplied split plan is not trusted");
-      return failure();
-    }
-  }
-
-  // Runtime depth can decline L1 independently of a known/static score.
-  // Keep pristine source for one ordinary companion only for host-visible
-  // domains; metadata/loop-dependent depth remains explicitly unknown.
-  if (candidateAccepted && profitability.candidate &&
-      !profitability.filtered()) {
-    auto geometry = profitability.candidate.getAs<DictionaryAttr>("geometry");
-    auto kind = geometry.getAs<StringAttr>("kind");
-    if (kind && (kind == "program_tiles" || kind == "flat_tiles" ||
-                 kind == "tiles_2d" || kind == "persistent_tiles"))
-      ordinaryCompanion = OwningOpRef<ModuleOp>(mod.clone());
   }
 
   auto writeProgramSplitResult = [&]() -> LogicalResult {
@@ -820,8 +748,92 @@ runProgramSplitRegBasePipeline(ModuleOp mod,
       }
       break;
     }
-    if (!candidateAccepted || !ordinaryUBFailure)
+    if (!ordinaryUBFailure)
       return false;
+    // Ordinary attempts leave mod untouched. Analyze its original structure
+    // only after MB-preserving recovery confirms a UB failure.
+    llvm::errs()
+        << "[program-split] analyzing candidate after ordinary MB UB failure\n";
+    candidateModule = OwningOpRef<ModuleOp>(mod.clone());
+    // The pristine ordinary module is unchanged. Resolve frontend intrinsic
+    // calls on the candidate using ordinary lowering's existing conversion,
+    // so semantic analysis reads operation interfaces rather than treating
+    // an opaque call spelling as either pure or forbidden by name.
+    if (failed(hfusion::adaptTritonKernelCalls(*candidateModule,
+                                               /*preserveUnrelatedIR=*/true)))
+      return failure();
+    // Existing numerical policy may inspect the original input-copy graph.
+    // Keep that decision when staging later replaces those copies.
+    hfusion::markCumulativeNumericalRequirements(*candidateModule);
+    if (failed(runPipeline(
+            *candidateModule,
+            [&](mlir::PassManager &pm) {
+              pm.addPass(hivm::createL1PrefetchAnalyzePass(
+                  config.getEnableTritonKernelCompile() &&
+                  config.getEnableAutoBlockifyLoop()));
+            },
+            config, "L1-semantic-analysis")))
+      return failure();
+    auto entry = hivm::getL1PrefetchPSEntry(*candidateModule);
+    if (!entry) {
+      candidateReason = "multiple_or_missing_functions";
+    } else {
+      candidateAccepted = entry->hasAttr("l1_prefetch_ps.accepted");
+      if (candidateAccepted) {
+        profitability = hivm::getL1PrefetchPSProfitability(entry);
+        std::string interfaceReason;
+        auto targetSpec = hacc::utils::getNPUTargetSpecAttr(
+            entry.getContext(), requestedConfig.getTarget(), entry.getLoc());
+        auto contract = hivm::getL1PrefetchPSLaunchContract(entry, targetSpec,
+                                                            interfaceReason);
+        if (failed(contract)) {
+          if (interfaceReason.empty())
+            return failure();
+          if (interfaceReason != "l1_reservation_exceeds_capacity") {
+            entry.emitError("L1 pipeline error: ") << interfaceReason;
+            return failure();
+          }
+          candidateAccepted = false;
+          candidateReason = interfaceReason;
+        } else {
+          candidateRuntimeContract = *contract;
+          auto external = hivm::getL1PrefetchPSExternalContract(entry);
+          if (failed(external)) {
+            entry.emitError(
+                "could not derive the accepted external launch contract");
+            return failure();
+          }
+          candidateExternalContract = *external;
+          candidateProof =
+              entry->getAttrOfType<StringAttr>("l1_prefetch_ps.proof");
+          candidateReason = "accepted";
+        }
+      } else {
+        auto reason =
+            entry->getAttrOfType<StringAttr>("l1_prefetch_ps.reject_reason");
+        if (!reason) {
+          entry.emitError(
+              "L1 pipeline error: semantic analysis produced no outcome");
+          return failure();
+        }
+        candidateReason = reason.getValue().str();
+      }
+    }
+    if (!candidateAccepted) {
+      llvm::errs() << "[program-split] reject: " << candidateReason << "\n";
+      return false;
+    }
+
+    // Runtime depth can decline L1 independently of a known/static score.
+    // Keep pristine source for one ordinary companion only for host-visible
+    // domains; metadata/loop-dependent depth remains explicitly unknown.
+    if (profitability.candidate && !profitability.filtered()) {
+      auto geometry = profitability.candidate.getAs<DictionaryAttr>("geometry");
+      auto kind = geometry.getAs<StringAttr>("kind");
+      if (kind && (kind == "program_tiles" || kind == "flat_tiles" ||
+                   kind == "tiles_2d" || kind == "persistent_tiles"))
+        ordinaryCompanion = OwningOpRef<ModuleOp>(mod.clone());
+    }
 
     // Selection marks live only in a diagnostic clone: ordinary compilation
     // is not changed by their effects on canonicalization or use counts.

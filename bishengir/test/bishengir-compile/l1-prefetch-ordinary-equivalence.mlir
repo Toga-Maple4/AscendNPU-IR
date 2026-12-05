@@ -1,9 +1,20 @@
 // Requesting split must not perturb a successfully compiled ordinary kernel.
 // RUN: bishengir-compile %s --target=Ascend950PR_9579 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=false -o %t.off.o
-// RUN: bishengir-compile %s --target=Ascend950PR_9579 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.on.o
+// RUN: bishengir-compile %s --target=Ascend950PR_9579 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.on.o > %t.on.log 2>&1
+// RUN: FileCheck %s --check-prefix=ORDER < %t.on.log
 // RUN: cmp %t.off.o %t.on.o
 // RUN: FileCheck %s --check-prefix=RESULT < %t.on.o.program_split.json
-// RESULT: "kind":"ordinary","reason":"ordinary_compiled"
+// RESULT: "reason":"not_analyzed","inputs":0,"compute_score":null
+// RESULT-SAME: "kind":"ordinary","reason":"ordinary_compiled"
+// ORDER: trying ordinary MB with reuse and fusion recovery
+// ORDER-NOT: analyzing candidate
+// ORDER-NOT: [program-split] reject:
+// Even a small MB-success input must not import a source-supplied physical plan.
+// RUN: sed 's/ascend.memory.pointer_args_noalias,/ascend.memory.pointer_args_noalias, program_split.plan_version = 1 : i32,/' %s > %t.spoofed.mlir
+// RUN: not bishengir-compile %t.spoofed.mlir --target=Ascend950PR_9579 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=true --enable-program-split-mix=true -o %t.spoofed.o 2>&1 | FileCheck %s --check-prefix=SPOOF
+// SPOOF: [program-split] reject: preexisting_program_split_plan
+// SPOOF-NOT: trying ordinary MB
+// SPOOF-NOT: analyzing candidate
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
   func.func @_gelu_direct_56aiv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf32> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf32> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32, %arg8: i32, %arg9: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", ascend.memory.pointer_args_noalias, mix_mode = "aiv", parallel_mode = "simd"} {
     %c2048 = arith.constant 2048 : index
