@@ -31,12 +31,12 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
   func.func @bounded_elementwise(%input: memref<?xf32>, %output: memref<?xf32>, %rows: i32, %columns: index, %rounds: i32) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, program_split.transformed, program_split.launch = {input_args = array<i32: 0>, output_arg = 1 : i32, tile_rows = 16 : i32, tile_cols = 64 : i32}} {
     %physical64 = hivm.hir.get_block_idx -> i64
     %physical = arith.trunci %physical64 {program_split.physical_id} : i64 to i32
-    %half = arith.constant {program_split.physical_count} 28 : i32
+    %two = arith.constant 2 : i32
     scope.scope : () -> () {
       %sub64 = hivm.hir.get_sub_block_idx -> i64
       %sub = arith.trunci %sub64 : i64 to i32
-      %streamOffset = arith.muli %sub, %half : i32
-      %logical = arith.addi %physical, %streamOffset {program_split.logical_id} : i32
+      %first = arith.muli %physical, %two : i32
+      %logical = arith.addi %first, %sub {program_split.logical_id} : i32
       %c0 = arith.constant 0 : index
       %c1 = arith.constant 1 : index
       %c16 = arith.constant 16 : index

@@ -36,7 +36,6 @@
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
   func.func @l1_fits_ub_fails(%src: memref<1024xf32>, %dst: memref<1024xf32>, %extra: memref<63488xf32, #hivm.address_space<gm>>) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, program_split.transformed, program_split.launch = {input_args = array<i32: 0>, output_arg = 1 : i32}} {
     %physical = arith.constant {program_split.physical_id} 0 : i32
-    %count = arith.constant {program_split.physical_count} 1 : i32
     %scratch = memref.alloc() : memref<63488xf32, #hivm.address_space<ub>>
     hivm.hir.load ins(%extra : memref<63488xf32, #hivm.address_space<gm>>) outs(%scratch : memref<63488xf32, #hivm.address_space<ub>>)
     scope.scope : () -> () {

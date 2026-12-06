@@ -12,12 +12,13 @@
 // RUN: bishengir-compile %s --target=Ascend950PR_9579 --enable-lib-call-no-inline=false --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --enable-auto-blockify-loop=true --enable-auto-multi-buffer=false --enable-program-split-mix=true -o %t.ordinary.o
 // RUN: FileCheck %s --check-prefix=ORDINARY < %t.ordinary.o.program_split.json
 // SCHEDULE: hivm.func_core_type = #hivm.func_core_type<MIX>
-// SCHEDULE: %[[HALF:.*]] = arith.constant {program_split.physical_count} 28 : i32
+// SCHEDULE: %[[PHYSICAL:.*]] = arith.trunci {{.*}}program_split.physical_id
 // SCHEDULE: scope.scope
 // SCHEDULE: %[[SUB:.*]] = hivm.hir.get_sub_block_idx -> i64
 // SCHEDULE: %[[SUB32:.*]] = arith.trunci %[[SUB]] : i64 to i32
-// SCHEDULE: %[[OFFSET:.*]] = arith.muli %[[SUB32]], %[[HALF]] : i32
-// SCHEDULE: %{{.*}} = arith.addi %{{.*}}, %[[OFFSET]] : i32
+// SCHEDULE: %[[TWO:.*]] = arith.constant 2 : i32
+// SCHEDULE: %[[FIRST:.*]] = arith.muli %[[PHYSICAL]], %[[TWO]] : i32
+// SCHEDULE: %{{.*}} = arith.addi %[[FIRST]], %[[SUB32]] : i32
 // SCHEDULE: program_split.whole_program_vector
 // ORDINARY: "kind":"ordinary"
 // MATERIALIZE: IR Dump After L1PrefetchMaterialize

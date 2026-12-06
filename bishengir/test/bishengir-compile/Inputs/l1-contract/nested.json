@@ -53,7 +53,7 @@
           },
           "launch": {
             "allow_odd_grid": false,
-            "distribution": "half_grid"
+            "distribution": "adjacent"
           }
         },
         "kind": "tiles_2d"
@@ -103,7 +103,7 @@
   },
   "launch": {
     "allow_odd_grid": false,
-    "distribution": "half_grid"
+    "distribution": "adjacent"
   },
   "target": "Ascend950PR_9589",
   "compile_options": {

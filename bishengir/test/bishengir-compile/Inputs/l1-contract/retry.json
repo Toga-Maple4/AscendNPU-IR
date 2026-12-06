@@ -36,7 +36,7 @@
           },
           "launch": {
             "allow_odd_grid": false,
-            "distribution": "fixed",
+            "distribution": "adjacent",
             "logical_programs": 56
           }
         },
@@ -80,7 +80,7 @@
   },
   "launch": {
     "allow_odd_grid": false,
-    "distribution": "fixed",
+    "distribution": "adjacent",
     "logical_programs": 56
   },
   "target": "Ascend950PR_9579",

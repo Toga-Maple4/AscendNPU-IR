@@ -144,7 +144,7 @@ LogicalResult guardInactivePeer(scf::ForOp loop, scf::IfOp work, Value logical,
 // loops before materialization, so parity and lookahead cross pair boundaries.
 LogicalResult normalizeResidentTileStream(
     scope::ScopeOp scope, Value selected, Value logicalBase, Value physicalId,
-    Value halfGrid, Value logicalGrid, IntegerAttr pairStride,
+    Value pairCount, Value logicalGrid, IntegerAttr pairStride,
     bool wholeProgram, ArrayRef<Value> positiveDivisors, IRRewriter &rewriter) {
   if (!pairStride)
     return success();
@@ -228,13 +228,13 @@ LogicalResult normalizeResidentTileStream(
       rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt(), 32);
   Value padding =
       rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt() - 1, 32);
-  Value remaining = rewriter.create<arith::SubIOp>(loc, halfGrid, physicalId);
+  Value remaining = rewriter.create<arith::SubIOp>(loc, pairCount, physicalId);
   Value rounded = rewriter.create<arith::AddIOp>(loc, remaining, padding);
   Value pairs = rewriter.create<arith::DivSIOp>(loc, rounded, stride);
   Value steps = rewriter.create<arith::MulIOp>(loc, pairs, tilesPerPair);
   bool nonempty = l1prefetch::isNonemptyTileStream(loop);
   loop.setUpperBound(steps);
-  // physical_block_count launches min(halfGrid, pairStride) groups. Therefore
+  // physical_block_count launches min(pairCount, pairStride) groups. Therefore
   // every launched group owns at least one pair; concatenation preserves entry.
   if (nonempty)
     loop->setAttr(l1prefetch::kNonemptyTileStream, rewriter.getUnitAttr());
@@ -244,7 +244,9 @@ LogicalResult normalizeResidentTileStream(
   Value flat = loop.getInductionVar();
   Value pair = rewriter.create<arith::DivSIOp>(loc, flat, tilesPerPair);
   Value tile = rewriter.create<arith::RemSIOp>(loc, flat, tilesPerPair);
-  Value offset = rewriter.create<arith::MulIOp>(loc, pair, stride);
+  Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
+  Value vectorStride = rewriter.create<arith::MulIOp>(loc, stride, two);
+  Value offset = rewriter.create<arith::MulIOp>(loc, pair, vectorStride);
   Value wideOffset =
       rewriter.create<arith::ExtSIOp>(loc, logicalBase.getType(), offset);
   Value logical = rewriter.create<arith::AddIOp>(loc, logicalBase, wideOffset);
@@ -417,9 +419,9 @@ struct L1PrefetchMapProgramsPass
     Operation *hardwareIdCast = physicalId.getDefiningOp();
 
     rewriter.setInsertionPoint(entry.getTerminator());
-    Value halfGrid;
+    Value pairCount;
     if (fixedLogical) {
-      halfGrid = rewriter.create<arith::ConstantIntOp>(
+      pairCount = rewriter.create<arith::ConstantIntOp>(
           loc, fixedLogical.getInt() / 2, 32);
     } else {
       Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
@@ -428,10 +430,8 @@ struct L1PrefetchMapProgramsPass
         Value one = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
         logicalCount = rewriter.create<arith::AddIOp>(loc, logicalCount, one);
       }
-      halfGrid = rewriter.create<arith::DivSIOp>(loc, logicalCount, two);
+      pairCount = rewriter.create<arith::DivSIOp>(loc, logicalCount, two);
     }
-    halfGrid.getDefiningOp()->setAttr("program_split.physical_count",
-                                      rewriter.getUnitAttr());
 
     // The accepted launch supplies an optional resident-pair extent. The
     // common normalizer below folds it into the tile loop, never around it.
@@ -456,7 +456,7 @@ struct L1PrefetchMapProgramsPass
       Value stride =
           rewriter.create<arith::ConstantIntOp>(loc, pairStride.getInt(), 32);
       auto resident =
-          rewriter.create<scf::ForOp>(loc, physicalId, halfGrid, stride);
+          rewriter.create<scf::ForOp>(loc, physicalId, pairCount, stride);
       rewriter.setInsertionPointToStart(resident.getBody());
       Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
       physicalId =
@@ -480,18 +480,11 @@ struct L1PrefetchMapProgramsPass
     Value subBlock = rewriter.create<GetSubBlockIdxOp>(loc).getResult();
     Value subBlockId =
         rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), subBlock);
-    Value logicalId32;
-    if (launch.contains("program_loop")) {
-      // Pair b owns ordinary virtual AIV streams 2*b and 2*b+1.
-      Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
-      Value first = rewriter.create<arith::MulIOp>(loc, physicalId, two);
-      logicalId32 = rewriter.create<arith::AddIOp>(loc, first, subBlockId);
-    } else {
-      Value logicalOffset =
-          rewriter.create<arith::MulIOp>(loc, subBlockId, halfGrid);
-      logicalId32 =
-          rewriter.create<arith::AddIOp>(loc, physicalId, logicalOffset);
-    }
+    // Pair b owns virtual AIV streams 2*b and 2*b+1 for every schedule.
+    // Program ownership is independent of the tile loop inside each program.
+    Value two = rewriter.create<arith::ConstantIntOp>(loc, 2, 32);
+    Value first = rewriter.create<arith::MulIOp>(loc, physicalId, two);
+    Value logicalId32 = rewriter.create<arith::AddIOp>(loc, first, subBlockId);
     Value logicalId = rewriter.create<arith::ExtSIOp>(
         loc, rewriter.getI64Type(), logicalId32);
     logicalId.getDefiningOp()->setAttr("program_split.logical_id",
@@ -507,7 +500,7 @@ struct L1PrefetchMapProgramsPass
     // Other schedules retain their existing flattened tile-stream mapping.
     if (!launch.contains("program_loop") &&
         failed(normalizeResidentTileStream(
-            vectorScope, selectedInput[0], logicalId, physicalId, halfGrid,
+            vectorScope, selectedInput[0], logicalId, physicalId, pairCount,
             (launch.contains("flat_tile") || launch.contains("program_tile"))
                 ? logicalMark.getSrc()
                 : Value{},

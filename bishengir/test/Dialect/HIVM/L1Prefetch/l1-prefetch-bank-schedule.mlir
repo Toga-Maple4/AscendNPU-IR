@@ -38,12 +38,11 @@ func.func @_gelu_fwd(%arg0: memref<?xi8> {hacc.arg_type = #hacc.arg_type<sync_bl
   %2 = hivm.hir.get_block_idx -> i64
   %3 = arith.trunci %2 {program_split.physical_id} : i64 to i32
   %c2_i32 = arith.constant 2 : i32
-  %4 = arith.divsi %1, %c2_i32 {program_split.physical_count} : i32
   scope.scope : () -> () {
     %5 = hivm.hir.get_sub_block_idx -> i64
     %6 = arith.trunci %5 : i64 to i32
-    %7 = arith.muli %6, %4 : i32
-    %8 = arith.addi %3, %7 : i32
+    %7 = arith.muli %3, %c2_i32 : i32
+    %8 = arith.addi %7, %6 : i32
     %9 = arith.extsi %8 {program_split.logical_id} : i32 to i64
     %c1_i32 = arith.constant 1 : i32
     %c2048_i32 = arith.constant 2048 : i32

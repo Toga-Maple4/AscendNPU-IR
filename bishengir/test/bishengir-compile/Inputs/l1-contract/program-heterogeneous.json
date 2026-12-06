@@ -80,7 +80,7 @@
           },
           "launch": {
             "allow_odd_grid": true,
-            "distribution": "resident_pairs",
+            "distribution": "resident_adjacent",
             "logical_grid": "xyz",
             "resident_stride": 28
           }
@@ -305,7 +305,7 @@
   },
   "launch": {
     "allow_odd_grid": true,
-    "distribution": "resident_pairs",
+    "distribution": "resident_adjacent",
     "logical_grid": "xyz",
     "resident_stride": 28
   },

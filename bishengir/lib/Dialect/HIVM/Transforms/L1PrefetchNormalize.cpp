@@ -915,11 +915,10 @@ mlir::hivm::getL1PrefetchPSExternalContract(func::FuncOp func) {
   const bool persistent =
       !flat && !program && !programLoop && !jagged && !selection.inner;
   const bool fixed = persistent && !selection.runtimePersistent;
-  StringRef distribution = programLoop ? "resident_adjacent"
-                           : fixed     ? "fixed"
-                           : flat || program || programLoop || jagged
-                               ? "resident_pairs"
-                               : "half_grid";
+  // Distribution describes launch extent; all schedules pair adjacent AIV IDs.
+  StringRef distribution = flat || program || programLoop || jagged
+                               ? "resident_adjacent"
+                               : "adjacent";
   launch.set("distribution", b.getStringAttr(distribution));
   launch.set("allow_odd_grid", b.getBoolAttr(flat || program));
   if (program || programLoop)

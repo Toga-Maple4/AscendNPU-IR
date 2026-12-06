@@ -139,15 +139,11 @@ struct L1PrefetchMaterializePass
     SmallVector<StoreOp> vectorStores;
     Operation *physicalIdOp = nullptr;
     Operation *logicalIdOp = nullptr;
-    Value runtimeHalfGrid;
 
     func.walk([&](Operation *op) {
       if (auto scope = dyn_cast<scope::ScopeOp>(op);
           scope && scope->hasAttr(kVectorProgram))
         vectorScope = scope;
-      if (op->hasAttr("program_split.physical_count") &&
-          op->getNumResults() == 1)
-        runtimeHalfGrid = op->getResult(0);
       if (op->hasAttr(kPhysicalId))
         physicalIdOp = op;
       if (op->hasAttr(kLogicalId))
@@ -195,7 +191,7 @@ struct L1PrefetchMaterializePass
       }
     });
 
-    if (!runtimeHalfGrid || !vectorScope || invalidSelection ||
+    if (!vectorScope || invalidSelection ||
         llvm::any_of(selectedMark, [](auto mark) { return !mark; }) ||
         !physicalIdOp || !logicalIdOp || physicalIdOp->getNumResults() != 1 ||
         logicalIdOp->getNumResults() != 1) {
@@ -745,17 +741,11 @@ struct L1PrefetchMaterializePass
     auto mapConsumerIteration = [&](OpBuilder &builder, Value iteration,
                                     Value ordinal, bool stream,
                                     IRMapping &mapping) -> FailureOr<Value> {
-      Value logical = physicalId;
-      if (programLoop) {
-        Value two = builder.create<arith::ConstantIntOp>(loc, 2, 32);
-        logical = builder.create<arith::MulIOp>(loc, physicalId, two);
-        if (stream) {
-          Value one = builder.create<arith::ConstantIntOp>(loc, 1, 32);
-          logical = builder.create<arith::AddIOp>(loc, logical, one);
-        }
-      } else if (stream) {
-        logical =
-            builder.create<arith::AddIOp>(loc, physicalId, runtimeHalfGrid);
+      Value two = builder.create<arith::ConstantIntOp>(loc, 2, 32);
+      Value logical = builder.create<arith::MulIOp>(loc, physicalId, two);
+      if (stream) {
+        Value one = builder.create<arith::ConstantIntOp>(loc, 1, 32);
+        logical = builder.create<arith::AddIOp>(loc, logical, one);
       }
       if (logical.getType() != logicalId.getType())
         logical =

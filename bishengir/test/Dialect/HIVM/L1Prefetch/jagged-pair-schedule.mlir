@@ -6,19 +6,26 @@
 // Real original 1D jagged IR immediately before MIX blockification.
 // All resident pairs share one normalized stream, including lookahead metadata.
 // STREAM: %[[PHYSICAL:.*]] = arith.trunci {{.*}}program_split.physical_id
-// STREAM: %[[HALF:.*]] = arith.divsi {{.*}}program_split.physical_count
-// STREAM: %[[BASE:.*]] = arith.extsi {{.*}}program_split.logical_id
+// STREAM: %[[PAIR_COUNT:.*]] = arith.divsi
+// STREAM: %[[SUB64:.*]] = hivm.hir.get_sub_block_idx
+// STREAM: %[[SUB:.*]] = arith.trunci %[[SUB64]]
+// STREAM: %[[TWO:.*]] = arith.constant 2 : i32
+// STREAM: %[[FIRST:.*]] = arith.muli %[[PHYSICAL]], %[[TWO]]
+// STREAM: %[[ID:.*]] = arith.addi %[[FIRST]], %[[SUB]]
+// STREAM: %[[BASE:.*]] = arith.extsi %[[ID]] {{.*}}program_split.logical_id
 // STREAM: %[[TILES:.*]] = arith.muli
 // STREAM: %[[STRIDE:.*]] = arith.constant 28 : i32
 // STREAM: %[[PAD:.*]] = arith.constant 27 : i32
-// STREAM: %[[LEFT:.*]] = arith.subi %[[HALF]], %[[PHYSICAL]]
+// STREAM: %[[LEFT:.*]] = arith.subi %[[PAIR_COUNT]], %[[PHYSICAL]]
 // STREAM: %[[ROUNDED:.*]] = arith.addi %[[LEFT]], %[[PAD]]
 // STREAM: %[[PAIRS:.*]] = arith.divsi %[[ROUNDED]], %[[STRIDE]]
 // STREAM: %[[STEPS:.*]] = arith.muli %[[PAIRS]], %[[TILES]]
 // STREAM: scf.for %[[FLAT:.*]] = {{.*}} to %[[STEPS]] step
 // STREAM-NEXT: %[[PAIR:.*]] = arith.divsi %[[FLAT]], %[[TILES]]
 // STREAM-NEXT: %[[TILE:.*]] = arith.remsi %[[FLAT]], %[[TILES]]
-// STREAM-NEXT: %[[OFFSET:.*]] = arith.muli %[[PAIR]], %[[STRIDE]]
+// STREAM-NEXT: %[[TWO_STEP:.*]] = arith.constant 2 : i32
+// STREAM-NEXT: %[[VECTOR_STRIDE:.*]] = arith.muli %[[STRIDE]], %[[TWO_STEP]]
+// STREAM-NEXT: %[[OFFSET:.*]] = arith.muli %[[PAIR]], %[[VECTOR_STRIDE]]
 // STREAM-NEXT: %[[WIDE:.*]] = arith.extsi %[[OFFSET]]
 // STREAM-NEXT: %[[LOGICAL:.*]] = arith.addi %[[BASE]], %[[WIDE]]
 // STREAM-NEXT: {{.*}}arith.trunci %[[LOGICAL]]

@@ -8,7 +8,10 @@
 // RUN: python3 %S/Inputs/check_l1_ordinary_fallback.py %t.bad.o nested_unproved_shape_bounds
 // BAD: [program-split] reject: nested_unproved_shape_bounds
 // FINAL-LABEL: func.func @_silu_fwd_kernel_mix_aic(
-// FINAL: llvm.sdiv {{.*}}program_split.physical_count
+// Adjacent ownership no longer needs the half-grid extent in the AIC.
+// FINAL: %[[TWO:.*]] = llvm.mlir.constant(2 : i32)
+// FINAL: %[[GROUP:.*]] = llvm.trunc {{.*}}program_split.physical_id
+// FINAL: llvm.mul %[[GROUP]], %[[TWO]] : i32
 // FINAL: call @load_gm_to_cbuf_2d_half_program_split(
 // The committed per-consumer handoff precedes the unchanged paired drain.
 // FINAL: "hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{pipe = 3 : i64, sync_id = 2 : i64}>

@@ -40,7 +40,7 @@
   },
   "launch": {
     "allow_odd_grid": false,
-    "distribution": "resident_pairs",
+    "distribution": "resident_adjacent",
     "resident_stride": 28
   },
   "target": "Ascend950PR_9579",

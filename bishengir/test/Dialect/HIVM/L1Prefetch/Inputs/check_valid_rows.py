@@ -47,7 +47,7 @@ for rows in (1, 7, 16):
         assert len(bounded) == 8, text
 
 # A non-jagged partial source uses each consumer's logical id. In this fixture,
-# consumer 1 starts 28 tiles later; it must not reuse consumer 0's row bound.
+# consumer 1 starts one tile later; it must not reuse consumer 0's row bound.
 text, copies = run(source)
 views = re.findall(r'memref.subview[^\n]*\[0, 0\] \[(%[a-zA-Z0-9_]+), 64\] \[1, 1\][^\n]*cbuf', text)
 assert len(views) == 4 and views[0] != views[1] and views[2] != views[3], views
@@ -84,3 +84,84 @@ views = re.findall(r'memref.subview[^\n]*\[0, 0\] \[(%[a-zA-Z0-9_]+), 64\] \[1, 
 assert len(views) == 8
 assert all(views[i] != views[i + 1] for i in range(0, 8, 2)), views
 print('PASS: independent inputs/consumers, zero/static/dynamic rows, full rows, required padding')
+
+# Fold representative worker/shape constants with the real compiler, then trace
+# the actual GM source -> bound L1 bank -> consumer delivery and AIV output view.
+# This checks producer/consumer agreement, not just the spelling of their IDs.
+def assignment(text, group, consumer, tiles=56):
+    if tiles % 2:
+        # Odd-grid supported schedules use independent resident consumers.
+        # Preserve that existing materializer precondition in the odd fixture.
+        text = text.replace('tile_rows = 16 : i32',
+                            'pair_stride = 28 : i32, tile_rows = 16 : i32')
+    for name, ty, value in (('rows', 'i32', tiles * 16), ('columns', 'index', 64),
+                            ('rounds', 'i32', 1)):
+        text = text.replace(f'%{name}: {ty}', f'%unused_{name}: {ty}', 1)
+        text = text.replace('    %physical64 =',
+                            f'    %{name} = arith.constant {value} : {ty}\n    %physical64 =', 1)
+    text = text.replace('hivm.hir.get_block_idx -> i64', f'arith.constant {group} : i64')
+    text = text.replace('hivm.hir.get_sub_block_idx -> i64', f'arith.constant {consumer} : i64')
+    p = subprocess.run([opt, '--l1-prefetch-materialize', '--canonicalize', '--cse'],
+                       input=text, text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr
+    constants, aliases, views, values, banks, deliveries, stores = {}, {}, {}, {}, {}, {}, []
+    def root(value):
+        while value in aliases:
+            value = aliases[value]
+        return value
+    for line in p.stdout.splitlines():
+        match = re.search(r'(%\w+) = arith.constant (-?\d+) : (?:index|i\d+)', line)
+        if match:
+            constants[match[1]] = int(match[2])
+        match = re.search(r'(%\w+) = memref.(?:cast|subview|memory_space_cast) (%\w+)', line)
+        if match:
+            aliases[match[1]] = root(match[2])
+        match = re.search(r'(%\w+) = memref.reinterpret_cast (%\w+) to offset: \[([^]]+)\]', line)
+        if match:
+            offset = constants[match[3]] if match[3].startswith('%') else int(match[3])
+            views[match[1]] = (match[2], offset)
+        match = re.search(r'hivm.hir.load ins\((%\w+) .* outs\((%\w+) ', line)
+        if match:
+            assert views[root(match[1])][0] == '%arg0', line
+            values[match[2]] = views[root(match[1])][1]
+        match = re.search(r'(%\w+) = bufferization.to_tensor (%\w+)', line)
+        if match and root(match[2]) in values:
+            values[match[1]] = values[root(match[2])]
+        match = re.search(r'annotation.mark (%\w+) keys = \["bind_buffer"\] values = \[(%\w+)', line)
+        if match:
+            banks[match[2]] = values[match[1]]
+        match = re.search(r'hivm.hir.l12ub ins\((%\w+) ', line)
+        if match:
+            peer = int('sub_blockid = true' in line)
+            assert peer not in deliveries, line
+            deliveries[peer] = banks[root(match[1])]
+        match = re.search(r'hivm.hir.store .* outs\((%\w+) ', line)
+        if match:
+            assert views[root(match[1])][0] == '%arg1', line
+            stores.append(views[root(match[1])][1])
+    expected = {v: (2 * group + v) * 16 * 64 for v in (0, 1)
+                if 2 * group + v < tiles}
+    assert deliveries == expected, (group, consumer, deliveries, expected)
+    delivered = [deliveries[consumer]] if consumer in deliveries else []
+    assert stores == delivered, ('producer/AIV address mismatch', group, consumer,
+                                 deliveries, stores)
+
+for tiles, groups in ((56, (0, 1, 27)), (5, (0, 1, 2))):
+    for group in groups:
+        for consumer in (0, 1):
+            assignment(source, group, consumer, tiles)
+# Restore the old half-grid AIV while keeping today's materializer. Both broken
+# fixtures compile, but their output addresses disagree with the delivered tile.
+old = source.replace('%two = arith.constant 2 : i32', '%two = arith.constant 28 : i32')
+old = old.replace('arith.muli %physical, %two', 'arith.muli %sub, %two')
+old = old.replace('arith.addi %first, %sub {program_split.logical_id}',
+                  'arith.addi %physical, %first {program_split.logical_id}')
+for group, consumer in ((1, 0), (0, 1)):
+    try:
+        assignment(old, group, consumer)
+    except AssertionError as error:
+        assert error.args[0][0] == 'producer/AIV address mismatch', error
+        print('Expected rejection:', error.args[0])
+    else:
+        raise AssertionError('old half-grid AIV unexpectedly agrees with producer')
+print('PASS: 12 adjacent producer/AIV address cases, inactive final peer, 2 half-grid mismatch twins')
