@@ -688,6 +688,12 @@ void SyncSolverV2::generateProcessingOrders(
     auto *rwOp2 = dyn_cast<RWOperation>(occ2->op);
     assert(rwOp2 != nullptr);
 
+    // Tree roots provide conservative candidates. Refine with the actual
+    // operations now available; a disjoint pair does not cover later pairs.
+    if (!checkMemInfoConflict(rwOp1, rwOp2, queueElement.node1->rootMemInfo,
+                              queueElement.node2->rootMemInfo))
+      return false;
+
     DEBUG_WITH_TYPE("hivm-gss-orders", {
       llvm::dbgs() << "handling: " << queueElement.occElement1.occIndex << ' '
                    << queueElement.occElement2.occIndex << '\n'

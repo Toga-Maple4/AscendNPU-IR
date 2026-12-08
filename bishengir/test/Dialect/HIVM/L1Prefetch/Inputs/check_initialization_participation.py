@@ -117,7 +117,7 @@ def check_protocol(traces, fills, vectors, inputs, seed=0):
             elif actor and 'call @' in text:
                 name = re.search(r'call @([\w]+)', text)[1]
                 if name in vectors or name.startswith(('copy_ubuf_to_ubuf', 'store_ubuf_to_gm')):
-                    queue.append(('fill' if name in fills else 'read', actor - 1, ordinal))
+                    queue.append(('fill' if text in fills else 'read', actor - 1, ordinal))
         queues.append(queue)
     # Observe each entry in its emitted order, including MTE3 readers when
     # storage is reused for outputs. Intra-core pipe ordering remains the
@@ -167,23 +167,62 @@ def verify(text):
     for chunk in text.split('  func.func @')[1:]:
         if 'hivm.vector_function' in chunk.split('\n', 1)[0]:
             definitions[chunk.split('(', 1)[0]] = chunk
-    # Distinguish selected-buffer fills from retained ordinary side-input fills.
-    # The fixture uses distinct physical shapes for these storage classes.
-    def geometry(field, fallback):
-        match = re.search(field + r' = array<i\d+: ([\d, ]+)>', text)
-        return list(map(int, match[1].split(','))) if match else [int(re.search(fallback + r' = (\d+)', text)[1])]
-    shapes = set(zip(geometry('input_tile_rows', 'tile_rows'),
-                     geometry('input_tile_cols', 'tile_cols')))
-    def fills_selected(body):
-        for shape in re.findall(r'memref<([\d+x]+)(?:f32|f16|bf16)', body.split('\n', 1)[0]):
-            dimensions = tuple(map(int, shape.rstrip('x').split('x')))
-            if (dimensions if len(dimensions) == 2 else (1, dimensions[0])) in shapes:
-                return True
-        return False
-    fills = {name for name, body in definitions.items()
-             if '.vdups.' in body and '.vld' not in body and '.plt.' not in body
-             and fills_selected(body)}
+    # Identify initialization by physical storage, not geometry. Ordinary
+    # fusion can leave a standalone intermediate fill with the same shape as
+    # an input; it has no obligation to precede delivery into another buffer.
+    entries = {}
+    for core in ('aic', 'aiv'):
+        chunks = [chunk for chunk in text.split('  func.func @')[1:]
+                  if re.match(r'\w+_mix_' + core + r'\(', chunk)]
+        assert len(chunks) == 1
+        entries[core] = chunks[0]
+
+    def ub_roots(body):
+        constants = dict(re.findall(
+            r'(%[\w]+) = llvm.mlir.constant\((-?\d+) : i64\)', body))
+        roots = {}
+        for value, address in re.findall(
+                r'(%[\w]+) = hivm.hir.pointer_cast\((%[\w]+)\) : '
+                r'memref<[^>]+#hivm.address_space<ub>>', body):
+            assert address in constants, ('nonconstant fixture UB root', address)
+            roots[value] = int(constants[address])
+        return roots
+
+    # This fixture's AIC UB views are the delivery destinations. Resolve each
+    # pure-fill call operand on the AIV, retaining call-site identity even when
+    # one outlined function is used for two different allocations.
+    aic_roots = ub_roots(entries['aic'])
+    aliases = dict(re.findall(
+        r'(%[\w]+)[^=\n]*= memref.(?:cast|reinterpret_cast|extract_strided_metadata) '
+        r'(%[\w]+)', entries['aic']))
+    def delivery_root(value):
+        seen = set()
+        while value not in aic_roots:
+            assert value not in seen and value in aliases, ('unresolved delivery', value)
+            seen.add(value)
+            value = aliases[value]
+        return aic_roots[value]
+    destinations = re.findall(r'call @l12ub_\w+\(%[\w]+, (%[\w]+)\)', entries['aic'])
+    selected = {delivery_root(value) for value in destinations}
+    assert selected == set(aic_roots.values()), 'fixture has non-delivery AIC UB roots'
+    assert selected, 'fixture must expose physical delivery destinations'
+    roots = ub_roots(entries['aiv'])
+    pure_fills = {name for name, body in definitions.items()
+                  if '.vdups.' in body and '.vld' not in body and '.plt.' not in body}
+    fills = set()
+    initialized = set()
+    for line in entries['aiv'].splitlines():
+        call = re.search(r'call @([\w]+)\(([^)]*)\)', line)
+        if not call or call[1] not in pure_fills:
+            continue
+        operands = re.findall(r'%[\w]+', call[2])
+        assert operands and all(value in roots for value in operands), (
+            'unresolved fixture initialization storage', line)
+        if any(roots[value] in selected for value in operands):
+            fills.add(line.strip().split(' : ')[0])
+            initialized.update(roots[value] for value in operands if roots[value] in selected)
     assert fills, 'fixture must retain original initialization VFs'
+    assert initialized == selected, 'fixture must initialize every delivery root'
     inputs = len(re.search(r'input_args = array<i32: ([\d, ]+)>', text)[1].split(','))
     bm = int(re.search(r'tile_rows = (\d+)', text)[1])
     bn = int(re.search(r'tile_cols = (\d+)', text)[1])
@@ -198,7 +237,7 @@ def verify(text):
             for seed in range(24):
                 check_protocol(traces, fills, definitions, inputs, seed)
             if rows > 0 and rows % bm == 0 and cols == bn:
-                assert not any(re.search(r'call @([\w]+)', line)[1] in fills
+                assert not any(line in fills
                                for events in traces[1:] for _, line in events if 'call @' in line)
                 # An initialization-only event must disappear on full tiles.
                 # A coalesced event still owes one publication for storage reuse.
@@ -224,7 +263,25 @@ def verify(text):
             pass
         else:
             raise AssertionError('missing-release negative twin escaped')
-    print(scenarios, 'actual CFG domains, 24 host schedules each; missing-release twins rejected')
+    # Keep every event and every later reuse obligation, but move one real
+    # selected-input fill behind readiness on the first partial tile. The
+    # checker must reject the first delivery, not merely a later iteration.
+    traces = [trace(text, core, bm, bn-1, 1, 0, sub)
+              for core, sub in [('aic', 0), ('aiv', 0), ('aiv', 1)]]
+    broken = [list(events) for events in traces]
+    first_fill = next(i for i, (ordinal, line) in enumerate(broken[1])
+                      if ordinal == 0 and line in fills)
+    moved = broken[1].pop(first_fill)
+    ready = next(i for i, (ordinal, line) in enumerate(broken[1])
+                 if ordinal == 0 and 'sync_block_wait[<VECTOR>, <PIPE_MTE1>' in line)
+    broken[1].insert(ready + 1, moved)
+    try:
+        check_protocol(broken, fills, definitions, inputs)
+    except AssertionError as error:
+        assert error.args[0] == ('delivery before final reader/initialization', 0, 0)
+    else:
+        raise AssertionError('late-first-initialization negative twin escaped')
+    print(scenarios, 'actual CFG domains, 24 host schedules each; missing-release and late-first-initialization twins rejected')
 
 
 if __name__ == '__main__':

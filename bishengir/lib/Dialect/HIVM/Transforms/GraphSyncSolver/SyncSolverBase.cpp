@@ -646,6 +646,25 @@ bool SyncSolverBase::checkMemInfoConflict(
     const MemInfo &memInfo2, std::optional<int64_t> lcmLen,
     std::optional<int64_t> eventIdNum,
     std::optional<std::pair<int64_t, int64_t>> offsetPair) {
+  // A byte address in one AIV's private UB does not alias that address in
+  // its peer's UB. L12UB already identifies the destination recipient. Refine
+  // only this physical UB comparison: L1 source/bank dependencies, other ops,
+  // same-recipient reuse and cross-core synchronization retain normal handling.
+  // Coarse memory-tree clustering has no operations: keep that conservative.
+  // Keep ordinary compilation unchanged while applying this fact to New-L1.
+  if (options.isIntraCoreMode() && rwOp1 && rwOp2 && memInfo1.pointerLikeInfo &&
+      memInfo2.pointerLikeInfo &&
+      memInfo1.pointerLikeInfo->addressSpace == hivm::AddressSpace::UB &&
+      memInfo2.pointerLikeInfo->addressSpace == hivm::AddressSpace::UB) {
+    auto first = dyn_cast_or_null<hivm::L12UBOp>(rwOp1->op);
+    auto second = dyn_cast_or_null<hivm::L12UBOp>(rwOp2->op);
+    if (first && second && first.getSubBlockid() != second.getSubBlockid()) {
+      auto func = first->getParentOfType<func::FuncOp>();
+      if (func && func == second->getParentOfType<func::FuncOp>() &&
+          func->hasAttr("program_split.transformed"))
+        return false;
+    }
+  }
   return MemInfo::checkConflict(memInfo1, memInfo2, lcmLen, eventIdNum,
                                 offsetPair,
                                 options.enableSubviewConflictRefinement);
