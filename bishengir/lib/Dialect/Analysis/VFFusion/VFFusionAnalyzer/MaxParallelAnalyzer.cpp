@@ -19,6 +19,7 @@
 #include "bishengir/Dialect/Analysis/VFFusion/CostModelInfo/CostModelInfoUtils.h"
 #include "bishengir/Dialect/Analysis/VFFusion/VFFusionAnalyzer.h"
 #include "bishengir/Dialect/HFusion/Utils/Utils.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
@@ -483,7 +484,14 @@ bool MaxParallelAnalyzer::areFusibleOps(const int producerIndex,
     }
   }
 
-  if (!option.isMixCV && !isInsertSliceFusionAllowed(producerOp, consumerOp)) {
+  // New-L1 changes where vector inputs are staged, not the vector program's
+  // fusion policy. Its normalized marker survives AIC/AIV splitting; retain
+  // the original insert_slice boundary without changing native MIX handling.
+  auto function = consumerOp->getParentOfType<func::FuncOp>();
+  bool fromVectorProgram =
+      function && function->hasAttr("program_split.transformed");
+  if ((!option.isMixCV || fromVectorProgram) &&
+      !isInsertSliceFusionAllowed(producerOp, consumerOp)) {
     LDBG("Rejecting fusion: insert_slice boundary");
     return false;
   }
